@@ -7,6 +7,7 @@ import 'package:si_hemat/core/constants/sync_constants.dart';
 import 'package:si_hemat/core/utils/currency_formatter.dart';
 import 'package:si_hemat/core/utils/date_formatter.dart';
 import 'package:si_hemat/features/ai_assistant/ai_models.dart';
+import 'package:si_hemat/features/ai_assistant/voice_input_service.dart';
 
 class AiChatInputScreen extends ConsumerStatefulWidget {
   const AiChatInputScreen({super.key});
@@ -17,6 +18,9 @@ class AiChatInputScreen extends ConsumerStatefulWidget {
 
 class _AiChatInputScreenState extends ConsumerState<AiChatInputScreen> {
   final _inputCtrl = TextEditingController();
+  late final VoiceInputController _voice;
+  VoiceInputStatus _voiceStatus = VoiceInputStatus.idle;
+  String _voicePrefix = '';
   bool _analyzing = false;
   bool _saving = false;
   String? _assistantReply;
@@ -31,12 +35,67 @@ class _AiChatInputScreenState extends ConsumerState<AiChatInputScreen> {
   ];
 
   @override
+  void initState() {
+    super.initState();
+    _voice = VoiceInputController(
+      onStatusChanged: (status) {
+        if (!mounted) return;
+        if (status == VoiceInputStatus.idle) {
+          ref.read(suppressAutoLockProvider.notifier).setSuppressed(false);
+        }
+        setState(() => _voiceStatus = status);
+      },
+      onPartialResult: (partial) {
+        if (!mounted) return;
+        final merged = VoiceInputController.mergeTranscript(_voicePrefix, partial);
+        _inputCtrl.value = TextEditingValue(
+          text: merged,
+          selection: TextSelection.collapsed(offset: merged.length),
+        );
+      },
+      onFinalResult: (spoken) {
+        if (!mounted) return;
+        final merged = VoiceInputController.mergeTranscript(_voicePrefix, spoken);
+        _inputCtrl.value = TextEditingValue(
+          text: merged,
+          selection: TextSelection.collapsed(offset: merged.length),
+        );
+      },
+      onError: (msg) {
+        if (!mounted) return;
+        ref.read(suppressAutoLockProvider.notifier).setSuppressed(false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg)),
+        );
+      },
+    );
+  }
+
+  @override
   void dispose() {
+    _voice.cancelListening();
+    _voice.dispose();
     _inputCtrl.dispose();
     super.dispose();
   }
 
+  Future<void> _toggleVoice() async {
+    if (_voice.isActive) {
+      await _voice.stopListening();
+      return;
+    }
+    _voicePrefix = _inputCtrl.text;
+    ref.read(suppressAutoLockProvider.notifier).setSuppressed(true);
+    final mode = await _voice.startListening(locale: 'id-ID');
+    if (mode != 'dialog' && mounted) {
+      ref.read(suppressAutoLockProvider.notifier).setSuppressed(false);
+    }
+  }
+
   Future<void> _analyze() async {
+    if (_voice.isActive) {
+      await _voice.stopListening();
+    }
     final text = _inputCtrl.text.trim();
     final family = ref.read(activeFamilyProvider).value;
     if (text.isEmpty || family == null) return;
@@ -142,7 +201,7 @@ class _AiChatInputScreenState extends ConsumerState<AiChatInputScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text(
-                    'Ceritakan transaksi Anda dengan bahasa sehari-hari',
+                    'Ketik atau ucapkan transaksi Anda dengan bahasa sehari-hari',
                     style: theme.textTheme.titleSmall?.copyWith(
                       fontWeight: FontWeight.w700,
                     ),
@@ -152,11 +211,63 @@ class _AiChatInputScreenState extends ConsumerState<AiChatInputScreen> {
                     controller: _inputCtrl,
                     maxLines: 3,
                     textCapitalization: TextCapitalization.sentences,
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       hintText:
                           'Contoh: Tadi beli kopi 28rb dan roti 22rb pakai Kas Keluarga',
+                      suffixIcon: IconButton(
+                        tooltip: _voiceStatus != VoiceInputStatus.idle
+                            ? 'Hentikan rekaman suara'
+                            : 'Input suara (Bahasa Indonesia)',
+                        onPressed: _analyzing ? null : _toggleVoice,
+                        icon: Icon(
+                          _voiceStatus != VoiceInputStatus.idle
+                              ? Icons.stop_circle_rounded
+                              : Icons.mic_none_rounded,
+                          color: _voiceStatus != VoiceInputStatus.idle
+                              ? AppTheme.expenseColor
+                              : colors.primary,
+                        ),
+                      ),
                     ),
                   ),
+                  if (_voiceStatus != VoiceInputStatus.idle) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppTheme.expenseColor.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.graphic_eq_rounded,
+                            size: 18,
+                            color: AppTheme.expenseColor,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _voiceStatus == VoiceInputStatus.processing
+                                  ? 'Memproses suara...'
+                                  : 'Mendengarkan (Bahasa Indonesia)... silakan bicara.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: AppTheme.expenseColor,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: _toggleVoice,
+                            child: const Text('Selesai'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   Wrap(
                     spacing: 8,
@@ -176,18 +287,52 @@ class _AiChatInputScreenState extends ConsumerState<AiChatInputScreen> {
                         .toList(),
                   ),
                   const SizedBox(height: 14),
-                  FilledButton.icon(
-                    onPressed: _analyzing ? null : _analyze,
-                    icon: _analyzing
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.auto_awesome_rounded),
-                    label: Text(
-                      _analyzing ? 'Menganalisis...' : 'Ubah Jadi Draft Transaksi',
-                    ),
+                  Row(
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _analyzing ? null : _toggleVoice,
+                        style: _voiceStatus != VoiceInputStatus.idle
+                            ? OutlinedButton.styleFrom(
+                                foregroundColor: AppTheme.expenseColor,
+                                side: const BorderSide(
+                                  color: AppTheme.expenseColor,
+                                ),
+                              )
+                            : null,
+                        icon: Icon(
+                          _voiceStatus != VoiceInputStatus.idle
+                              ? Icons.stop_rounded
+                              : Icons.mic_rounded,
+                        ),
+                        label: Text(
+                          _voiceStatus != VoiceInputStatus.idle
+                              ? 'Stop'
+                              : 'Suara',
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: _analyzing ? null : _analyze,
+                          icon: _analyzing
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.auto_awesome_rounded),
+                          label: Text(
+                            _analyzing
+                                ? 'Menganalisis...'
+                                : 'Buat Draft Transaksi',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),

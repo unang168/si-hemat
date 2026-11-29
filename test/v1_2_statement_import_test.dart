@@ -13,6 +13,7 @@ import 'package:si_hemat/features/ai_assistant/ai_models.dart';
 import 'package:si_hemat/features/ai_assistant/gemini_client.dart';
 import 'package:si_hemat/features/ai_assistant/nine_router_client.dart';
 import 'package:si_hemat/features/ai_assistant/statement_import_service.dart';
+import 'package:si_hemat/features/ai_assistant/voice_input_service.dart';
 import 'package:si_hemat/features/onboarding/onboarding_service.dart';
 import 'package:si_hemat/features/transactions/transaction_service.dart';
 import 'package:si_hemat/features/wallets/wallet_service.dart';
@@ -451,5 +452,29 @@ void main() {
         await db.close();
       },
     );
+  });
+
+  group('v1.3: VoiceInputController transcript merging', () {
+    test('merges spoken Indonesian transcript cleanly with existing typed text',
+        () {
+      expect(
+        VoiceInputController.mergeTranscript(
+          '',
+          '  beli kopi 25 ribu tunai  ',
+        ),
+        'beli kopi 25 ribu tunai',
+      );
+      expect(
+        VoiceInputController.mergeTranscript(
+          'Tadi pagi ',
+          'beli bensin 50 ribu',
+        ),
+        'Tadi pagi beli bensin 50 ribu',
+      );
+      expect(
+        VoiceInputController.mergeTranscript('Sudah ketik', '   '),
+        'Sudah ketik',
+      );
+    });
   });
 }

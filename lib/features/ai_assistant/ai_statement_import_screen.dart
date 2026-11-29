@@ -97,22 +97,34 @@ class _AiStatementImportScreenState
     }
   }
 
-  Future<void> _pickPdfAndImport() async {
+  static bool _isPdfFile(PlatformFile file, Uint8List bytes) {
+    final ext = (file.extension ?? '').toLowerCase();
+    final name = file.name.toLowerCase();
+    if (ext == 'pdf' || name.endsWith('.pdf')) return true;
+    // Check standard %PDF- magic header in case extension is missing
+    return bytes.length >= 4 &&
+        bytes[0] == 0x25 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x44 &&
+        bytes[3] == 0x46;
+  }
+
+  Future<void> _pickFilesAndImport() async {
     final family = ref.read(activeFamilyProvider).value;
     final walletId = _selectedWalletId;
     if (family == null || walletId == null) return;
 
     ref.read(suppressAutoLockProvider.notifier).setSuppressed(true);
-    PlatformFile? picked;
+    final List<PlatformFile> pickedFiles;
     try {
-      picked = await FilePicker.pickFile(
+      pickedFiles = await FilePicker.pickFiles(
         type: FileType.custom,
-        allowedExtensions: const ['pdf'],
+        allowedExtensions: const ['pdf', 'jpg', 'jpeg', 'png', 'webp'],
       );
     } finally {
       ref.read(suppressAutoLockProvider.notifier).setSuppressed(false);
     }
-    if (picked == null || !mounted) return;
+    if (pickedFiles.isEmpty || !mounted) return;
 
     setState(() {
       _processing = true;
@@ -121,52 +133,103 @@ class _AiStatementImportScreenState
       _result = null;
       _items = const [];
       _dismissedMismatchBanner = false;
-      _sourceLabel = 'PDF: ${picked!.name}';
-      _progress = const StatementImportProgress(
+      _sourceLabel = pickedFiles.length == 1
+          ? 'File: ${pickedFiles.first.name}'
+          : '${pickedFiles.length} file mutasi (File Manager)';
+      _progress = StatementImportProgress(
         currentPage: 0,
-        totalPages: 1,
+        totalPages: pickedFiles.length,
         foundCount: 0,
-        statusText: 'Membuka file PDF secara lokal di HP...',
+        statusText: 'Menyiapkan ${pickedFiles.length} file mutasi...',
       );
     });
 
     try {
-      final pdfBytes = await picked.readAsBytes();
-      var passwordAttempt = 0;
+      final pageImages = <Uint8List>[];
+      var pdfCount = 0;
+      var imageCount = 0;
 
-      final pageJpegs = await PdfStatementRenderer.renderPdfToJpegs(
-        pdfBytes: pdfBytes,
-        fileName: picked.name,
-        passwordProvider: () async {
-          if (!mounted) return null;
-          passwordAttempt++;
-          return showDialog<String>(
-            context: context,
-            barrierDismissible: false,
-            builder: (_) => _PdfPasswordDialog(
-              fileName: picked!.name,
-              isRetry: passwordAttempt > 1,
-            ),
+      for (var idx = 0; idx < pickedFiles.length; idx++) {
+        if (_cancelled) break;
+        if (pageImages.length >= PdfStatementRenderer.maxSupportedPages) break;
+
+        final file = pickedFiles[idx];
+        final bytes = await file.readAsBytes();
+        if (bytes.isEmpty) continue;
+
+        if (_isPdfFile(file, bytes)) {
+          pdfCount++;
+          var passwordAttempt = 0;
+          final renderedPages = await PdfStatementRenderer.renderPdfToJpegs(
+            pdfBytes: bytes,
+            fileName: file.name,
+            passwordProvider: () async {
+              if (!mounted) return null;
+              passwordAttempt++;
+              return showDialog<String>(
+                context: context,
+                barrierDismissible: false,
+                builder: (_) => _PdfPasswordDialog(
+                  fileName: file.name,
+                  isRetry: passwordAttempt > 1,
+                ),
+              );
+            },
+            onProgress: (rendered, total) {
+              if (!mounted) return;
+              setState(() {
+                _progress = StatementImportProgress(
+                  currentPage: rendered,
+                  totalPages: total,
+                  foundCount: 0,
+                  statusText:
+                      'Menyiapkan ${file.name} (hal $rendered/$total)...',
+                );
+              });
+            },
           );
-        },
-        onProgress: (rendered, total) {
-          if (!mounted) return;
-          setState(() {
-            _progress = StatementImportProgress(
-              currentPage: rendered,
-              totalPages: total,
-              foundCount: 0,
-              statusText: 'Menyiapkan halaman PDF $rendered dari $total...',
-            );
-          });
-        },
-      );
+          final remaining =
+              PdfStatementRenderer.maxSupportedPages - pageImages.length;
+          pageImages.addAll(renderedPages.take(remaining));
+        } else {
+          imageCount++;
+          if (mounted) {
+            setState(() {
+              _progress = StatementImportProgress(
+                currentPage: idx + 1,
+                totalPages: pickedFiles.length,
+                foundCount: 0,
+                statusText:
+                    'Mengompresi gambar ${idx + 1} dari ${pickedFiles.length}...',
+              );
+            });
+          }
+          final compressed =
+              await PdfStatementRenderer.compressStatementImage(bytes);
+          pageImages.add(compressed);
+        }
+      }
 
-      if (!mounted) return;
+      if (!mounted || _cancelled) return;
+      if (pageImages.isEmpty) {
+        setState(() {
+          _error = 'Tidak ada file PDF atau gambar valid yang dapat dibaca.';
+        });
+        return;
+      }
+
+      if (pdfCount > 0 && imageCount > 0) {
+        _sourceLabel = '$pdfCount PDF + $imageCount gambar (${pageImages.length} halaman)';
+      } else if (pdfCount == 1 && pickedFiles.length == 1) {
+        _sourceLabel = 'PDF: ${pickedFiles.first.name} (${pageImages.length} halaman)';
+      } else if (imageCount > 0) {
+        _sourceLabel = 'Gambar Mutasi ($imageCount file dari File Manager)';
+      }
+
       await _processPageImages(
         familyId: family.id,
         walletId: walletId,
-        pageImages: pageJpegs,
+        pageImages: pageImages,
       );
     } on PdfStatementException catch (e) {
       if (!mounted) return;
@@ -634,17 +697,18 @@ class _AiStatementImportScreenState
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    'Mendukung e-Statement PDF 1 bulan (terkunci password maupun tidak) dan 1–10 screenshot m-banking mingguan/harian.',
+                    'Pilih 1 atau beberapa file PDF e-Statement (berpassword/tidak) maupun gambar screenshot (JPG/PNG/WEBP) langsung dari File Manager atau Galeri.',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: colors.onSurfaceVariant,
                     ),
                   ),
                   const SizedBox(height: 14),
                   FilledButton.icon(
-                    onPressed:
-                        (_processing || wallets.isEmpty) ? null : _pickPdfAndImport,
-                    icon: const Icon(Icons.picture_as_pdf_outlined),
-                    label: const Text('Upload PDF Mutasi (1 Bulan)'),
+                    onPressed: (_processing || wallets.isEmpty)
+                        ? null
+                        : _pickFilesAndImport,
+                    icon: const Icon(Icons.folder_open_rounded),
+                    label: const Text('Pilih File Mutasi (PDF / JPG / PNG)'),
                   ),
                   const SizedBox(height: 10),
                   Row(
@@ -655,7 +719,7 @@ class _AiStatementImportScreenState
                               ? null
                               : () => _pickScreenshotsAndImport(),
                           icon: const Icon(Icons.photo_library_outlined),
-                          label: const Text('Screenshot (1–10)'),
+                          label: const Text('Dari Galeri (1–10)'),
                         ),
                       ),
                       const SizedBox(width: 10),

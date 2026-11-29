@@ -94,9 +94,9 @@ class _HomeShellScreenState extends ConsumerState<HomeShellScreen> {
                         Theme.of(sheetCtx).colorScheme.onPrimaryContainer,
                     child: const Icon(Icons.chat_bubble_outline_rounded),
                   ),
-                  title: const Text('Catat via Chat AI'),
+                  title: const Text('Catat via Chat AI (Teks / Suara)'),
                   subtitle: const Text(
-                    'Ketik santai, otomatis pecah jadi draft transaksi',
+                    'Ketik atau ucapkan santai, otomatis pecah jadi draft transaksi',
                   ),
                   onTap: () {
                     Navigator.pop(sheetCtx);

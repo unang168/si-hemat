@@ -1,8 +1,18 @@
 package id.sihemat.si_hemat
 
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
@@ -17,10 +27,19 @@ import java.util.concurrent.Executors
 
 class MainActivity : FlutterFragmentActivity() {
     private val pdfChannelName = "id.sihemat/pdf_renderer"
+    private val voiceChannelName = "id.sihemat/voice_input"
+    private val reqRecordAudio = 4102
+    private val reqSpeechIntent = 4103
+
     private val pdfExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var pdfBoxReady = false
+
+    private var voiceChannel: MethodChannel? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var pendingVoiceLocale: String = "id-ID"
+    private var pendingVoiceStartResult: MethodChannel.Result? = null
 
     private fun ensurePdfBoxInitialized() {
         if (!pdfBoxReady) {
@@ -32,6 +51,11 @@ class MainActivity : FlutterFragmentActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
+        setupPdfChannel(flutterEngine)
+        setupVoiceChannel(flutterEngine)
+    }
+
+    private fun setupPdfChannel(flutterEngine: FlutterEngine) {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, pdfChannelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -143,7 +167,229 @@ class MainActivity : FlutterFragmentActivity() {
             }
     }
 
+    private fun setupVoiceChannel(flutterEngine: FlutterEngine) {
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, voiceChannelName)
+        voiceChannel = channel
+        channel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "isAvailable" -> {
+                    result.success(isSpeechAvailable())
+                }
+
+                "startListening" -> {
+                    val locale = call.argument<String>("locale") ?: "id-ID"
+                    pendingVoiceLocale = locale
+                    val granted = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        pendingVoiceStartResult = result
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.RECORD_AUDIO),
+                            reqRecordAudio,
+                        )
+                        return@setMethodCallHandler
+                    }
+                    startSpeechRecognition(locale, result)
+                }
+
+                "stopListening" -> {
+                    mainHandler.post {
+                        try {
+                            speechRecognizer?.stopListening()
+                        } catch (_: Exception) {
+                        }
+                        result.success(true)
+                    }
+                }
+
+                "cancelListening" -> {
+                    mainHandler.post {
+                        try {
+                            speechRecognizer?.cancel()
+                        } catch (_: Exception) {
+                        }
+                        voiceChannel?.invokeMethod("onState", "idle")
+                        result.success(true)
+                    }
+                }
+
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun isSpeechAvailable(): Boolean {
+        if (SpeechRecognizer.isRecognitionAvailable(this)) return true
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        return intent.resolveActivity(packageManager) != null
+    }
+
+    private fun startSpeechRecognition(locale: String, result: MethodChannel.Result) {
+        mainHandler.post {
+            if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                try {
+                    speechRecognizer?.destroy()
+                    val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+                    speechRecognizer = recognizer
+                    recognizer.setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {
+                            voiceChannel?.invokeMethod("onState", "listening")
+                        }
+
+                        override fun onBeginningOfSpeech() {}
+
+                        override fun onRmsChanged(rmsdB: Float) {
+                            voiceChannel?.invokeMethod("onRms", rmsdB.toDouble())
+                        }
+
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+
+                        override fun onEndOfSpeech() {
+                            voiceChannel?.invokeMethod("onState", "processing")
+                        }
+
+                        override fun onError(error: Int) {
+                            voiceChannel?.invokeMethod("onState", "idle")
+                            val message = mapSpeechError(error)
+                            voiceChannel?.invokeMethod(
+                                "onError",
+                                mapOf("code" to error, "message" to message),
+                            )
+                        }
+
+                        override fun onResults(results: Bundle?) {
+                            val matches = results
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            val text = matches?.firstOrNull()?.trim().orEmpty()
+                            voiceChannel?.invokeMethod("onState", "idle")
+                            if (text.isNotEmpty()) {
+                                voiceChannel?.invokeMethod("onResult", text)
+                            }
+                        }
+
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            val matches = partialResults
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            val text = matches?.firstOrNull()?.trim().orEmpty()
+                            if (text.isNotEmpty()) {
+                                voiceChannel?.invokeMethod("onPartial", text)
+                            }
+                        }
+
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                    })
+
+                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(
+                            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                        )
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, locale)
+                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                        putExtra(
+                            RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                            2200L,
+                        )
+                    }
+                    recognizer.startListening(intent)
+                    result.success("inline")
+                    return@post
+                } catch (_: Exception) {
+                    // Fall through to system speech dialog fallback
+                }
+            }
+
+            // Fallback: system speech recognition dialog (for devices without inline service)
+            val dialogIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                )
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Ucapkan transaksi atau pertanyaan Anda...")
+            }
+            if (dialogIntent.resolveActivity(packageManager) != null) {
+                @Suppress("DEPRECATION")
+                startActivityForResult(dialogIntent, reqSpeechIntent)
+                result.success("dialog")
+            } else {
+                result.error(
+                    "SPEECH_UNAVAILABLE",
+                    "Layanan pengenalan suara (Google Speech Services) tidak tersedia di perangkat ini.",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun mapSpeechError(error: Int): String {
+        return when (error) {
+            SpeechRecognizer.ERROR_AUDIO -> "Gagal merekam audio dari mikrofon."
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                "Izin mikrofon belum diaktifkan untuk Si-Hemat."
+            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                "Koneksi internet dibutuhkan untuk pengenalan suara."
+            SpeechRecognizer.ERROR_NO_MATCH ->
+                "Suara belum terdengar jelas. Coba ucapkan lagi lebih dekat ke mikrofon."
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+                "Layanan suara sedang sibuk, coba sebentar lagi."
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                "Tidak ada suara terdeteksi. Ketuk ikon mikrofon lalu langsung bicara."
+            else -> "Gagal mengenali suara (kode $error)."
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == reqRecordAudio) {
+            val pending = pendingVoiceStartResult
+            pendingVoiceStartResult = null
+            if (pending != null) {
+                val granted = grantResults.isNotEmpty() &&
+                    grantResults[0] == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    startSpeechRecognition(pendingVoiceLocale, pending)
+                } else {
+                    pending.error(
+                        "PERMISSION_DENIED",
+                        "Izin mikrofon ditolak. Aktifkan izin Mikrofon untuk Si-Hemat di Setelan Aplikasi HP.",
+                        null,
+                    )
+                }
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqSpeechIntent) {
+            voiceChannel?.invokeMethod("onState", "idle")
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                val matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                val text = matches?.firstOrNull()?.trim().orEmpty()
+                if (text.isNotEmpty()) {
+                    voiceChannel?.invokeMethod("onResult", text)
+                }
+            }
+        }
+    }
+
     override fun onDestroy() {
+        try {
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        }
+        speechRecognizer = null
         pdfExecutor.shutdownNow()
         super.onDestroy()
     }

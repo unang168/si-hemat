@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:si_hemat/app/providers.dart';
 import 'package:si_hemat/app/theme/app_theme.dart';
 import 'package:si_hemat/core/utils/date_formatter.dart';
+import 'package:si_hemat/features/ai_assistant/voice_input_service.dart';
 
 class AiReportChatScreen extends ConsumerStatefulWidget {
   const AiReportChatScreen({
@@ -20,6 +21,9 @@ class AiReportChatScreen extends ConsumerStatefulWidget {
 class _AiReportChatScreenState extends ConsumerState<AiReportChatScreen> {
   final _inputCtrl = TextEditingController();
   final _scrollCtrl = ScrollController();
+  late final VoiceInputController _voice;
+  VoiceInputStatus _voiceStatus = VoiceInputStatus.idle;
+  String _voicePrefix = '';
   bool _sending = false;
   String? _error;
 
@@ -33,6 +37,38 @@ class _AiReportChatScreenState extends ConsumerState<AiReportChatScreen> {
   @override
   void initState() {
     super.initState();
+    _voice = VoiceInputController(
+      onStatusChanged: (status) {
+        if (!mounted) return;
+        if (status == VoiceInputStatus.idle) {
+          ref.read(suppressAutoLockProvider.notifier).setSuppressed(false);
+        }
+        setState(() => _voiceStatus = status);
+      },
+      onPartialResult: (partial) {
+        if (!mounted) return;
+        final merged = VoiceInputController.mergeTranscript(_voicePrefix, partial);
+        _inputCtrl.value = TextEditingValue(
+          text: merged,
+          selection: TextSelection.collapsed(offset: merged.length),
+        );
+      },
+      onFinalResult: (spoken) {
+        if (!mounted) return;
+        final merged = VoiceInputController.mergeTranscript(_voicePrefix, spoken);
+        _inputCtrl.value = TextEditingValue(
+          text: merged,
+          selection: TextSelection.collapsed(offset: merged.length),
+        );
+      },
+      onError: (msg) {
+        if (!mounted) return;
+        ref.read(suppressAutoLockProvider.notifier).setSuppressed(false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg)),
+        );
+      },
+    );
     if (widget.initialPrompt != null && widget.initialPrompt!.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _sendQuestion(widget.initialPrompt!);
@@ -42,12 +78,30 @@ class _AiReportChatScreenState extends ConsumerState<AiReportChatScreen> {
 
   @override
   void dispose() {
+    _voice.cancelListening();
+    _voice.dispose();
     _inputCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
   }
 
+  Future<void> _toggleVoice() async {
+    if (_voice.isActive) {
+      await _voice.stopListening();
+      return;
+    }
+    _voicePrefix = _inputCtrl.text;
+    ref.read(suppressAutoLockProvider.notifier).setSuppressed(true);
+    final mode = await _voice.startListening(locale: 'id-ID');
+    if (mode != 'dialog' && mounted) {
+      ref.read(suppressAutoLockProvider.notifier).setSuppressed(false);
+    }
+  }
+
   Future<void> _sendQuestion(String rawText) async {
+    if (_voice.isActive) {
+      await _voice.stopListening();
+    }
     final text = rawText.trim();
     final family = ref.read(activeFamilyProvider).value;
     if (text.isEmpty || family == null || _sending) return;
@@ -270,30 +324,84 @@ class _AiReportChatScreenState extends ConsumerState<AiReportChatScreen> {
           ),
           SafeArea(
             top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _inputCtrl,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: _sendQuestion,
-                      decoration: const InputDecoration(
-                        hintText: 'Tanya laporan bulan ini...',
-                        isDense: true,
-                      ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_voiceStatus != VoiceInputStatus.idle)
+                  Container(
+                    width: double.infinity,
+                    color: AppTheme.expenseColor.withValues(alpha: 0.12),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 6,
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.graphic_eq_rounded,
+                          size: 16,
+                          color: AppTheme.expenseColor,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _voiceStatus == VoiceInputStatus.processing
+                                ? 'Memproses suara...'
+                                : 'Mendengarkan (Bahasa Indonesia)... silakan bicara.',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: AppTheme.expenseColor,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  IconButton.filled(
-                    onPressed: _sending
-                        ? null
-                        : () => _sendQuestion(_inputCtrl.text),
-                    icon: const Icon(Icons.send_rounded),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _inputCtrl,
+                          textInputAction: TextInputAction.send,
+                          onSubmitted: _sendQuestion,
+                          decoration: const InputDecoration(
+                            hintText: 'Ketik atau bicara tanya laporan...',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      IconButton.filledTonal(
+                        tooltip: _voiceStatus != VoiceInputStatus.idle
+                            ? 'Hentikan rekaman suara'
+                            : 'Tanya dengan suara',
+                        style: _voiceStatus != VoiceInputStatus.idle
+                            ? IconButton.styleFrom(
+                                backgroundColor: AppTheme.expenseColor
+                                    .withValues(alpha: 0.18),
+                                foregroundColor: AppTheme.expenseColor,
+                              )
+                            : null,
+                        onPressed: _sending ? null : _toggleVoice,
+                        icon: Icon(
+                          _voiceStatus != VoiceInputStatus.idle
+                              ? Icons.stop_rounded
+                              : Icons.mic_rounded,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      IconButton.filled(
+                        onPressed: _sending
+                            ? null
+                            : () => _sendQuestion(_inputCtrl.text),
+                        icon: const Icon(Icons.send_rounded),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ],
