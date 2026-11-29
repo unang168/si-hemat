@@ -11,6 +11,7 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.view.WindowManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -28,6 +29,7 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterFragmentActivity() {
     private val pdfChannelName = "id.sihemat/pdf_renderer"
     private val voiceChannelName = "id.sihemat/voice_input"
+    private val keepAwakeChannelName = "id.sihemat/keep_awake"
     private val reqRecordAudio = 4102
     private val reqSpeechIntent = 4103
 
@@ -53,6 +55,92 @@ class MainActivity : FlutterFragmentActivity() {
 
         setupPdfChannel(flutterEngine)
         setupVoiceChannel(flutterEngine)
+        setupKeepAwakeChannel(flutterEngine)
+    }
+
+    private fun setupKeepAwakeChannel(flutterEngine: FlutterEngine) {
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, keepAwakeChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "start" -> {
+                        val title = call.argument<String>("title")
+                            ?: "Si-Hemat sedang memproses AI"
+                        val text = call.argument<String>("text")
+                            ?: "Proses tetap berjalan walau layar dimatikan..."
+                        val keepScreenOn = call.argument<Boolean>("keepScreenOn") ?: true
+                        val useForegroundService =
+                            call.argument<Boolean>("useForegroundService") ?: true
+                        mainHandler.post {
+                            if (keepScreenOn) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                            if (useForegroundService) {
+                                try {
+                                    val intent = Intent(this, ImportKeepAliveService::class.java).apply {
+                                        action = ImportKeepAliveService.ACTION_START
+                                        putExtra(ImportKeepAliveService.EXTRA_TITLE, title)
+                                        putExtra(ImportKeepAliveService.EXTRA_TEXT, text)
+                                    }
+                                    ContextCompat.startForegroundService(this, intent)
+                                } catch (_: Exception) {
+                                    // FLAG_KEEP_SCREEN_ON still protects active screen even if FGS blocked
+                                }
+                            }
+                            result.success(true)
+                        }
+                    }
+
+                    "update" -> {
+                        val title = call.argument<String>("title")
+                        val text = call.argument<String>("text") ?: ""
+                        mainHandler.post {
+                            if (ImportKeepAliveService.isRunning) {
+                                try {
+                                    val intent = Intent(this, ImportKeepAliveService::class.java).apply {
+                                        action = ImportKeepAliveService.ACTION_UPDATE
+                                        if (!title.isNullOrBlank()) {
+                                            putExtra(ImportKeepAliveService.EXTRA_TITLE, title)
+                                        }
+                                        putExtra(ImportKeepAliveService.EXTRA_TEXT, text)
+                                    }
+                                    startService(intent)
+                                } catch (_: Exception) {
+                                }
+                            }
+                            result.success(true)
+                        }
+                    }
+
+                    "stop" -> {
+                        mainHandler.post {
+                            stopKeepAwakeInternal()
+                            result.success(true)
+                        }
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun stopKeepAwakeInternal() {
+        try {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } catch (_: Exception) {
+        }
+        if (ImportKeepAliveService.isRunning) {
+            try {
+                val intent = Intent(this, ImportKeepAliveService::class.java).apply {
+                    action = ImportKeepAliveService.ACTION_STOP
+                }
+                startService(intent)
+            } catch (_: Exception) {
+                try {
+                    stopService(Intent(this, ImportKeepAliveService::class.java))
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     private fun setupPdfChannel(flutterEngine: FlutterEngine) {
@@ -385,6 +473,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
+        stopKeepAwakeInternal()
         try {
             speechRecognizer?.destroy()
         } catch (_: Exception) {

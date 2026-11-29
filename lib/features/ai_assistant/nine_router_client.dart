@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -6,19 +7,23 @@ import 'package:si_hemat/features/ai_assistant/gemini_client.dart';
 
 /// OpenAI-compatible REST client for **9Router** (and compatible local/remote
 /// OpenAI-format gateways), supporting text chat, JSON structured parsing,
-/// multimodal receipt vision (`image_url` data URI), and live `/models` listing.
+/// multimodal receipt/statement vision (`image_url` data URI), SSE streaming
+/// keep-alive, transient retry, and live `/models` listing.
 class NineRouterClient {
-  NineRouterClient({Dio? dio})
-      : _dio = dio ??
+  NineRouterClient({
+    Dio? dio,
+    this.retryDelay = const Duration(milliseconds: 1200),
+  }) : _dio = dio ??
             Dio(
               BaseOptions(
-                connectTimeout: const Duration(seconds: 20),
-                receiveTimeout: const Duration(seconds: 120),
-                sendTimeout: const Duration(seconds: 45),
+                connectTimeout: const Duration(seconds: 25),
+                receiveTimeout: const Duration(seconds: 240),
+                sendTimeout: const Duration(seconds: 60),
               ),
             );
 
   final Dio _dio;
+  final Duration retryDelay;
 
   static const String defaultBaseUrl = 'http://192.168.1.10:20128/v1';
 
@@ -108,15 +113,46 @@ class NineRouterClient {
       if (apiKey.trim().isNotEmpty) 'Authorization': 'Bearer ${apiKey.trim()}',
     };
 
-    Future<String> send({required bool includeJsonResponseFormat}) async {
+    Future<String> send({
+      required bool includeJsonResponseFormat,
+      required bool useStream,
+    }) async {
       final body = <String, dynamic>{
         'model': trimmedModel,
         'messages': messages,
-        'stream': false,
+        'stream': useStream,
         if (includeJsonResponseFormat)
           'response_format': {'type': 'json_object'},
         'max_tokens': ?maxTokens,
       };
+
+      if (useStream) {
+        final response = await _dio.post<ResponseBody>(
+          endpoint,
+          data: jsonEncode(body),
+          options: Options(
+            headers: {
+              ...headers,
+              'Accept': 'text/event-stream, application/json',
+            },
+            responseType: ResponseType.stream,
+          ),
+        );
+        final bodyStream = response.data;
+        if (bodyStream == null) {
+          throw const GeminiException(
+            '9Router tidak mengembalikan aliran respons. Coba ulangi lagi.',
+          );
+        }
+        final rawText = await _readStreamAsString(bodyStream.stream);
+        final text = extractFromStreamOrJson(rawText);
+        if (text == null || text.trim().isEmpty) {
+          throw const GeminiException(
+            '9Router tidak mengembalikan teks jawaban. Pastikan model/combo aktif dan coba lagi.',
+          );
+        }
+        return text;
+      }
 
       final response = await _dio.post<dynamic>(
         endpoint,
@@ -134,20 +170,82 @@ class NineRouterClient {
       return text;
     }
 
-    try {
-      return await send(includeJsonResponseFormat: jsonSchema != null);
-    } on DioException catch (e) {
-      // Some upstream models behind 9Router reject `response_format: json_object`
-      // with HTTP 400; retry cleanly relying on our strict JSON system prompt.
-      if (jsonSchema != null && e.response?.statusCode == 400) {
-        try {
-          return await send(includeJsonResponseFormat: false);
-        } on DioException catch (retryErr) {
-          throw _mapDioError(retryErr, normalizedBase);
+    // Prefer SSE streaming so active token/keepalive traffic keeps mobile
+    // carrier NATs & reverse proxies alive during vision/statement OCR.
+    var useJsonFormat = jsonSchema != null;
+    var useStream = true;
+
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await send(
+          includeJsonResponseFormat: useJsonFormat,
+          useStream: useStream,
+        );
+      } on DioException catch (e) {
+        final code = e.response?.statusCode;
+        // Some upstream models behind 9Router reject `response_format` or `stream: true`
+        // with HTTP 400; fall back cleanly without consuming the transient retry budget.
+        if (code == 400 && (useJsonFormat || useStream)) {
+          if (useJsonFormat) {
+            useJsonFormat = false;
+            try {
+              return await send(
+                includeJsonResponseFormat: false,
+                useStream: useStream,
+              );
+            } on DioException catch (retryErr) {
+              if (retryErr.response?.statusCode == 400 && useStream) {
+                useStream = false;
+                try {
+                  return await send(
+                    includeJsonResponseFormat: false,
+                    useStream: false,
+                  );
+                } on DioException catch (finalErr) {
+                  throw _mapDioError(finalErr, normalizedBase);
+                }
+              }
+              throw _mapDioError(retryErr, normalizedBase);
+            }
+          } else {
+            useStream = false;
+            try {
+              return await send(
+                includeJsonResponseFormat: false,
+                useStream: false,
+              );
+            } on DioException catch (finalErr) {
+              throw _mapDioError(finalErr, normalizedBase);
+            }
+          }
         }
+
+        final isTransient = e.type == DioExceptionType.receiveTimeout ||
+            e.type == DioExceptionType.sendTimeout ||
+            e.type == DioExceptionType.connectionError ||
+            code == 502 ||
+            code == 503 ||
+            code == 504;
+        if (attempt == 0 && isTransient) {
+          if (retryDelay > Duration.zero) {
+            await Future<void>.delayed(retryDelay);
+          }
+          continue;
+        }
+        throw _mapDioError(e, normalizedBase);
+      } on GeminiException {
+        // If SSE stream produced an empty payload on an unusual proxy, try non-stream once.
+        if (attempt == 0 && useStream) {
+          useStream = false;
+          continue;
+        }
+        rethrow;
       }
-      throw _mapDioError(e, normalizedBase);
     }
+
+    throw const GeminiException(
+      'Permintaan ke 9Router gagal setelah dicoba ulang. Silakan coba lagi.',
+    );
   }
 
   /// Calls `GET <baseUrl>/models` to fetch active model & combo IDs from 9Router.
@@ -198,6 +296,75 @@ class NineRouterClient {
       userText: 'Balas singkat tepat 2 kata: Koneksi berhasil.',
       maxTokens: 32,
     );
+  }
+
+  /// Parses either an OpenAI SSE (`data: {...}`) stream body or a plain JSON
+  /// chat-completion response body and returns the cleaned assistant text.
+  static String? extractFromStreamOrJson(String rawBody) {
+    final trimmed = rawBody.trim();
+    if (trimmed.isEmpty) return null;
+
+    // Fast path: plain JSON response (non-streaming gateway or fallback)
+    if (trimmed.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map<String, dynamic>) {
+          return extractCompletionText(decoded);
+        }
+      } catch (_) {
+        // Fall through to SSE line parser below
+      }
+    }
+
+    final buffer = StringBuffer();
+    for (final rawLine in const LineSplitter().convert(trimmed)) {
+      final line = rawLine.trim();
+      if (!line.startsWith('data:')) continue;
+      final payload = line.substring(5).trim();
+      if (payload.isEmpty || payload == '[DONE]') continue;
+      try {
+        final obj = jsonDecode(payload);
+        if (obj is! Map<String, dynamic>) continue;
+        final choices = obj['choices'];
+        if (choices is! List || choices.isEmpty) continue;
+        final first = choices.first;
+        if (first is! Map) continue;
+
+        final delta = first['delta'];
+        if (delta is Map) {
+          final content = delta['content'];
+          if (content is String) {
+            buffer.write(content);
+          } else if (content is List) {
+            for (final part in content) {
+              if (part is Map && part['text'] is String) {
+                buffer.write(part['text'] as String);
+              }
+            }
+          }
+          continue;
+        }
+
+        // Some proxies send full message objects inside SSE frames
+        final msgText = extractCompletionText(obj);
+        if (msgText != null && msgText.isNotEmpty) {
+          buffer.write(msgText);
+        }
+      } catch (_) {
+        // Skip malformed/keepalive frame safely
+      }
+    }
+
+    final combined = stripThinkBlocks(buffer.toString());
+    return combined.isEmpty ? null : combined;
+  }
+
+  Future<String> _readStreamAsString(Stream<Uint8List> stream) async {
+    final chunks = BytesBuilder(copy: false);
+    await for (final chunk in stream) {
+      chunks.add(chunk);
+    }
+    return utf8.decode(chunks.takeBytes(), allowMalformed: true);
   }
 
   /// Extracts assistant text from OpenAI-compatible `choices[0].message.content`,

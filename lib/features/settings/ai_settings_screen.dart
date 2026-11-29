@@ -380,9 +380,10 @@ class _AiSettingsScreenState extends ConsumerState<AiSettingsScreen> {
                             decoration: const InputDecoration(
                               labelText: 'Model ID atau Nama Combo',
                               hintText:
-                                  'Contoh: gemini/gemini-2.5-flash atau my-combo',
+                                  'Contoh: sihemat-fast atau gemini-2.5-flash',
+                              helperMaxLines: 3,
                               helperText:
-                                  'Untuk Scan Struk, pilih model/combo yang mendukung Vision (gambar).',
+                                  'Untuk Scan Struk & Import Mutasi yang cepat, pilih combo/model Vision Flash/Low (mis. sihemat-fast) dan hindari model thinking xhigh agar tidak timeout.',
                               prefixIcon: Icon(Icons.smart_toy_outlined),
                             ),
                           ),

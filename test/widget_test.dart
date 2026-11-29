@@ -1,11 +1,16 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/date_symbol_data_local.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:si_hemat/app/providers.dart';
+import 'package:si_hemat/app/theme/app_theme.dart';
 import 'package:si_hemat/core/constants/sync_constants.dart';
 import 'package:si_hemat/core/database/app_database.dart';
 import 'package:si_hemat/core/security/app_lock_service.dart';
 import 'package:si_hemat/core/security/secure_storage_service.dart';
+import 'package:si_hemat/features/ai_assistant/ai_chat_input_screen.dart';
+import 'package:si_hemat/features/ai_assistant/ai_models.dart';
+import 'package:si_hemat/features/ai_assistant/ai_statement_import_screen.dart';
 import 'package:si_hemat/main.dart';
 
 class _TestKeyStore implements SecureKeyStore {
@@ -159,5 +164,117 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Rp ••••••'), findsWidgets);
+  });
+
+  testWidgets(
+      'v1.3.1: AiChatInputScreen renders Suara & Buat Draft Transaksi buttons cleanly in Dark & Light themes without RenderFlex overflow',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    for (final theme in [AppTheme.dark(), AppTheme.light()]) {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            secureKeyStoreProvider.overrideWithValue(_TestKeyStore()),
+            aiConfigProvider.overrideWith(
+              (ref) async => const AiConfig(
+                provider: AiProviderType.nineRouter,
+                apiKey: '',
+                model: '',
+                nineRouterBaseUrl: 'http://192.168.1.10:20128/v1',
+                nineRouterApiKey: 'sk-test',
+                nineRouterModel: 'sihemat-fast',
+              ),
+            ),
+            allWalletsWithBalanceProvider.overrideWith(
+              (ref) => Stream.value(const []),
+            ),
+            categoriesProvider.overrideWith((ref) => Stream.value(const [])),
+          ],
+          child: MaterialApp(
+            theme: theme,
+            home: const AiChatInputScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      final voiceFinder = find.text('Suara');
+      final draftFinder = find.text('Buat Draft Transaksi');
+      expect(voiceFinder, findsOneWidget);
+      expect(draftFinder, findsOneWidget);
+      expect(tester.getSize(voiceFinder).width, greaterThan(20));
+      expect(tester.getSize(draftFinder).width, greaterThan(50));
+    }
+  });
+
+  testWidgets(
+      'v1.3.1: AiStatementImportScreen renders File, Galeri & Foto buttons cleanly without RenderFlex overflow',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const now = 1764000000000;
+    const mockWallet = Wallet(
+      id: 'w-1',
+      familyId: 'fam-1',
+      ownerMemberId: 'm-1',
+      name: 'Mandiri Pribadi',
+      type: WalletType.bank,
+      visibility: VisibilityScope.personal,
+      initialBalance: 1000000,
+      icon: 'account_balance',
+      color: 0xFF0E7C66,
+      createdAt: now,
+      updatedAt: now,
+      updatedByDeviceId: 'dev-1',
+      isDeleted: false,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          secureKeyStoreProvider.overrideWithValue(_TestKeyStore()),
+          aiConfigProvider.overrideWith(
+            (ref) async => const AiConfig(
+              provider: AiProviderType.nineRouter,
+              apiKey: '',
+              model: '',
+              nineRouterBaseUrl: 'http://192.168.1.10:20128/v1',
+              nineRouterApiKey: 'sk-test',
+              nineRouterModel: 'sihemat-fast',
+            ),
+          ),
+          allWalletsWithBalanceProvider.overrideWith(
+            (ref) => Stream.value(
+              const [WalletWithBalance(wallet: mockWallet, balance: 1000000)],
+            ),
+          ),
+          categoriesProvider.overrideWith((ref) => Stream.value(const [])),
+          walletBankHintsProvider.overrideWith((ref) async => const {}),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.dark(),
+          home: const AiStatementImportScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final fileFinder = find.text('Pilih File Mutasi (PDF / JPG / PNG)');
+    final galleryFinder = find.text('Dari Galeri (1–10)');
+    final cameraFinder = find.text('Foto');
+    expect(fileFinder, findsOneWidget);
+    expect(galleryFinder, findsOneWidget);
+    expect(cameraFinder, findsOneWidget);
+    expect(tester.getSize(galleryFinder).width, greaterThan(40));
+    expect(tester.getSize(cameraFinder).width, greaterThan(20));
   });
 }

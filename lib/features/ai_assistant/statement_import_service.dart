@@ -112,6 +112,7 @@ class StatementImportResult {
     this.detectedAccountHolder,
     this.detectedPeriod,
     this.suggestedWalletId,
+    this.partialWarning,
   });
 
   final List<StatementDraftItem> items;
@@ -122,6 +123,7 @@ class StatementImportResult {
   final String? detectedAccountHolder;
   final String? detectedPeriod;
   final String? suggestedWalletId;
+  final String? partialWarning;
 
   bool get hasDetectedAccount =>
       (detectedBank != null && detectedBank!.trim().isNotEmpty) ||
@@ -272,6 +274,7 @@ ATURAN SANGAT KETAT (WAJIB DIIKUTI):
     String? detectedLast4;
     String? detectedHolder;
     String? detectedPeriod;
+    String? partialWarning;
     var processedPages = 0;
 
     for (var i = 0; i < pageImages.length; i++) {
@@ -287,15 +290,24 @@ ATURAN SANGAT KETAT (WAJIB DIIKUTI):
         ),
       );
 
-      final rawJson = await aiService.runMultimodalPrompt(
-        systemInstruction: systemInstruction,
-        userText:
-            'Baca halaman/screenshot mutasi ke-$pageNum dari ${pageImages.length} ini dan ekstrak seluruh baris transaksi lengkap dalam JSON.',
-        imageBytes: pageImages[i],
-        imageMimeType: 'image/jpeg',
-        jsonSchema: schema,
-        maxOutputTokens: 4096,
-      );
+      final String rawJson;
+      try {
+        rawJson = await aiService.runMultimodalPrompt(
+          systemInstruction: systemInstruction,
+          userText:
+              'Baca halaman/screenshot mutasi ke-$pageNum dari ${pageImages.length} ini dan ekstrak seluruh baris transaksi lengkap dalam JSON.',
+          imageBytes: pageImages[i],
+          imageMimeType: 'image/jpeg',
+          jsonSchema: schema,
+          maxOutputTokens: 4096,
+        );
+      } catch (e) {
+        if (processedPages == 0) rethrow;
+        partialWarning =
+            'Proses berhenti pada halaman $pageNum/${pageImages.length}: $e. '
+            '${collected.length} transaksi dari $processedPages halaman sebelumnya tetap berhasil diselamatkan.';
+        break;
+      }
 
       processedPages++;
       final decoded = _decodePageJson(
@@ -358,6 +370,7 @@ ATURAN SANGAT KETAT (WAJIB DIIKUTI):
       detectedAccountHolder: detectedHolder,
       detectedPeriod: detectedPeriod,
       suggestedWalletId: suggestedWalletId,
+      partialWarning: partialWarning,
     );
   }
 

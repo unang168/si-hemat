@@ -291,14 +291,15 @@ class _AiChatInputScreenState extends ConsumerState<AiChatInputScreen> {
                     children: [
                       OutlinedButton.icon(
                         onPressed: _analyzing ? null : _toggleVoice,
-                        style: _voiceStatus != VoiceInputStatus.idle
-                            ? OutlinedButton.styleFrom(
-                                foregroundColor: AppTheme.expenseColor,
-                                side: const BorderSide(
-                                  color: AppTheme.expenseColor,
-                                ),
-                              )
-                            : null,
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          foregroundColor: _voiceStatus != VoiceInputStatus.idle
+                              ? AppTheme.expenseColor
+                              : null,
+                          side: _voiceStatus != VoiceInputStatus.idle
+                              ? const BorderSide(color: AppTheme.expenseColor)
+                              : null,
+                        ),
                         icon: Icon(
                           _voiceStatus != VoiceInputStatus.idle
                               ? Icons.stop_rounded

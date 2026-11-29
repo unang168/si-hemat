@@ -11,6 +11,7 @@ import 'package:si_hemat/core/constants/sync_constants.dart';
 import 'package:si_hemat/core/utils/currency_formatter.dart';
 import 'package:si_hemat/core/utils/date_formatter.dart';
 import 'package:si_hemat/core/utils/idr_input_formatter.dart';
+import 'package:si_hemat/core/utils/keep_awake_service.dart';
 import 'package:si_hemat/features/ai_assistant/ai_models.dart';
 
 class AiReceiptScanScreen extends ConsumerStatefulWidget {
@@ -37,6 +38,7 @@ class _AiReceiptScanScreenState extends ConsumerState<AiReceiptScanScreen> {
 
   @override
   void dispose() {
+    KeepAwakeService.stop();
     _amountCtrl.dispose();
     _merchantCtrl.dispose();
     _noteCtrl.dispose();
@@ -64,13 +66,20 @@ class _AiReceiptScanScreenState extends ConsumerState<AiReceiptScanScreen> {
       _allDrafts = const [];
     });
 
+    final lockNotifier = ref.read(suppressAutoLockProvider.notifier);
+    lockNotifier.setSuppressed(true);
+    await KeepAwakeService.start(
+      title: 'Si-Hemat memindai struk',
+      text: 'AI sedang membaca foto struk / QRIS...',
+    );
+
     try {
       final rawBytes = await picked.readAsBytes();
       final compressed = await FlutterImageCompress.compressWithList(
         rawBytes,
-        minWidth: 1280,
-        minHeight: 1280,
-        quality: 80,
+        minWidth: 1200,
+        minHeight: 1200,
+        quality: 78,
         format: CompressFormat.jpeg,
       );
 
@@ -98,7 +107,13 @@ class _AiReceiptScanScreenState extends ConsumerState<AiReceiptScanScreen> {
       if (!mounted) return;
       setState(() => _error = e.toString());
     } finally {
-      if (mounted) setState(() => _scanning = false);
+      await KeepAwakeService.stop();
+      try {
+        lockNotifier.setSuppressed(false);
+      } catch (_) {}
+      if (mounted) {
+        setState(() => _scanning = false);
+      }
     }
   }
 

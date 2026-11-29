@@ -25,7 +25,7 @@ class PdfStatementRenderer {
 
   static const MethodChannel _channel = MethodChannel('id.sihemat/pdf_renderer');
   static const int maxSupportedPages = 25;
-  static const int targetWidthPx = 1440;
+  static const int targetWidthPx = 1200;
 
   static Future<List<Uint8List>> renderPdfToJpegs({
     required Uint8List pdfBytes,
@@ -97,11 +97,11 @@ class PdfStatementRenderer {
             'path': tempFile.path,
             'password': password,
             'pageIndex': i,
-            'dpi': 155,
+            'dpi': 140,
           },
         );
         if (rendered == null || rendered.isEmpty) continue;
-        final compressed = await compressStatementImage(rendered);
+        final compressed = await compressStatementImage(rendered, quality: 82);
         jpegs.add(compressed);
       }
 
@@ -129,14 +129,17 @@ class PdfStatementRenderer {
   }
 
   /// Compresses mobile-banking screenshots or rendered PDF pages into crisp JPEGs
-  /// preserving small table digits cleanly for AI Vision.
-  static Future<Uint8List> compressStatementImage(Uint8List rawBytes) async {
+  /// preserving small table digits cleanly while keeping payload size fast for AI Vision.
+  static Future<Uint8List> compressStatementImage(
+    Uint8List rawBytes, {
+    int quality = 78,
+  }) async {
     try {
       return await FlutterImageCompress.compressWithList(
         rawBytes,
         minWidth: targetWidthPx,
         minHeight: targetWidthPx,
-        quality: 85,
+        quality: quality,
         format: CompressFormat.jpeg,
       );
     } catch (_) {

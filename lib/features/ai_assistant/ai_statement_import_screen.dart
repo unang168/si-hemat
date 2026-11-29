@@ -12,6 +12,7 @@ import 'package:si_hemat/core/database/app_database.dart';
 import 'package:si_hemat/core/utils/currency_formatter.dart';
 import 'package:si_hemat/core/utils/date_formatter.dart';
 import 'package:si_hemat/core/utils/idr_input_formatter.dart';
+import 'package:si_hemat/core/utils/keep_awake_service.dart';
 import 'package:si_hemat/features/ai_assistant/ai_models.dart';
 import 'package:si_hemat/features/ai_assistant/pdf_statement_renderer.dart';
 import 'package:si_hemat/features/ai_assistant/statement_import_service.dart';
@@ -52,6 +53,13 @@ class _AiStatementImportScreenState
   void didChangeDependencies() {
     super.didChangeDependencies();
     _ensureDefaultWalletAndHydrate();
+  }
+
+  @override
+  void dispose() {
+    _cancelled = true;
+    KeepAwakeService.stop();
+    super.dispose();
   }
 
   void _ensureDefaultWalletAndHydrate() {
@@ -144,6 +152,13 @@ class _AiStatementImportScreenState
       );
     });
 
+    final lockNotifier = ref.read(suppressAutoLockProvider.notifier);
+    lockNotifier.setSuppressed(true);
+    await KeepAwakeService.start(
+      title: 'Si-Hemat memproses mutasi',
+      text: 'Menyiapkan ${pickedFiles.length} file mutasi...',
+    );
+
     try {
       final pageImages = <Uint8List>[];
       var pdfCount = 0;
@@ -176,14 +191,15 @@ class _AiStatementImportScreenState
               );
             },
             onProgress: (rendered, total) {
+              final status = 'Menyiapkan ${file.name} (hal $rendered/$total)...';
+              KeepAwakeService.update(text: status);
               if (!mounted) return;
               setState(() {
                 _progress = StatementImportProgress(
                   currentPage: rendered,
                   totalPages: total,
                   foundCount: 0,
-                  statusText:
-                      'Menyiapkan ${file.name} (hal $rendered/$total)...',
+                  statusText: status,
                 );
               });
             },
@@ -193,14 +209,16 @@ class _AiStatementImportScreenState
           pageImages.addAll(renderedPages.take(remaining));
         } else {
           imageCount++;
+          final status =
+              'Mengompresi gambar ${idx + 1} dari ${pickedFiles.length}...';
+          KeepAwakeService.update(text: status);
           if (mounted) {
             setState(() {
               _progress = StatementImportProgress(
                 currentPage: idx + 1,
                 totalPages: pickedFiles.length,
                 foundCount: 0,
-                statusText:
-                    'Mengompresi gambar ${idx + 1} dari ${pickedFiles.length}...',
+                statusText: status,
               );
             });
           }
@@ -240,6 +258,10 @@ class _AiStatementImportScreenState
       if (!mounted) return;
       setState(() => _error = e.toString());
     } finally {
+      await KeepAwakeService.stop();
+      try {
+        lockNotifier.setSuppressed(false);
+      } catch (_) {}
       if (mounted) {
         setState(() {
           _processing = false;
@@ -286,6 +308,13 @@ class _AiStatementImportScreenState
       );
     });
 
+    final lockNotifier = ref.read(suppressAutoLockProvider.notifier);
+    lockNotifier.setSuppressed(true);
+    await KeepAwakeService.start(
+      title: 'Si-Hemat memproses mutasi',
+      text: 'Mengompresi ${pickedFiles.length} gambar mutasi...',
+    );
+
     try {
       final compressedPages = <Uint8List>[];
       for (var i = 0; i < pickedFiles.length; i++) {
@@ -304,6 +333,10 @@ class _AiStatementImportScreenState
       if (!mounted) return;
       setState(() => _error = e.toString());
     } finally {
+      await KeepAwakeService.stop();
+      try {
+        lockNotifier.setSuppressed(false);
+      } catch (_) {}
       if (mounted) {
         setState(() {
           _processing = false;
@@ -324,6 +357,9 @@ class _AiStatementImportScreenState
           pageImages: pageImages,
           isCancelled: () => _cancelled,
           onProgress: (p) {
+            final notifText =
+                '${p.statusText}${p.foundCount > 0 ? ' (${p.foundCount} transaksi)' : ''}';
+            KeepAwakeService.update(text: notifText);
             if (!mounted) return;
             setState(() => _progress = p);
           },
@@ -714,21 +750,39 @@ class _AiStatementImportScreenState
                   Row(
                     children: [
                       Expanded(
+                        flex: 3,
                         child: OutlinedButton.icon(
                           onPressed: (_processing || wallets.isEmpty)
                               ? null
                               : () => _pickScreenshotsAndImport(),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
                           icon: const Icon(Icons.photo_library_outlined),
-                          label: const Text('Dari Galeri (1–10)'),
+                          label: const Text(
+                            'Dari Galeri (1–10)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 10),
-                      OutlinedButton.icon(
-                        onPressed: (_processing || wallets.isEmpty)
-                            ? null
-                            : () => _pickScreenshotsAndImport(fromCamera: true),
-                        icon: const Icon(Icons.camera_alt_outlined),
-                        label: const Text('Foto'),
+                      Expanded(
+                        flex: 2,
+                        child: OutlinedButton.icon(
+                          onPressed: (_processing || wallets.isEmpty)
+                              ? null
+                              : () => _pickScreenshotsAndImport(fromCamera: true),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
+                          icon: const Icon(Icons.camera_alt_outlined),
+                          label: const Text(
+                            'Foto',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
                       ),
                     ],
                   ),
@@ -754,6 +808,26 @@ class _AiStatementImportScreenState
                         ),
                       ],
                     ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.bolt_rounded,
+                          size: 15,
+                          color: colors.primary,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'Layar dijaga tetap menyala • Proses tetap berjalan meski layar dimatikan.',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: colors.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ],
                   const SizedBox(height: 10),
                   Text(
@@ -776,6 +850,31 @@ class _AiStatementImportScreenState
                 child: Text(
                   _error!,
                   style: TextStyle(color: expenseColor),
+                ),
+              ),
+            ),
+          ],
+
+          if (_result?.partialWarning != null) ...[
+            const SizedBox(height: 12),
+            Card(
+              color: warningColor.withValues(alpha: 0.14),
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.warning_amber_rounded, color: warningColor),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        _result!.partialWarning!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -810,16 +909,21 @@ class _AiStatementImportScreenState
                       ],
                     ),
                     const SizedBox(height: 10),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
+                    Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 8,
+                      runSpacing: 8,
                       children: [
                         TextButton(
                           onPressed: () =>
                               setState(() => _dismissedMismatchBanner = true),
                           child: const Text('Tetap di Dompet Ini'),
                         ),
-                        const SizedBox(width: 8),
                         FilledButton(
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(64, 42),
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                          ),
                           onPressed: () =>
                               _changeTargetWallet(suggestedWallet.id),
                           child: Text('Pindahkan ke ${suggestedWallet.name}'),

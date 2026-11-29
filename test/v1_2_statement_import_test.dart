@@ -477,4 +477,174 @@ void main() {
       );
     });
   });
+
+  group('v1.3.1: 9Router SSE Streaming, Retry & Partial Page Recovery', () {
+    test('extractFromStreamOrJson parses SSE chunks, ignores reasoning_content, strips <think>, and falls back to plain JSON',
+        () {
+      const sseBody = '''
+: keep-alive
+
+data: {"id":"1","choices":[{"delta":{"reasoning_content":"hidden thought"}}]}
+
+data: {"id":"1","choices":[{"delta":{"content":"<think>skip me</think>{\\"reply\\":"}}]}
+
+data: {"id":"1","choices":[{"delta":{"content":"\\"OK\\",\\"transactions\\":[]}"}}]}
+
+data: [DONE]
+''';
+      expect(
+        NineRouterClient.extractFromStreamOrJson(sseBody),
+        '{"reply":"OK","transactions":[]}',
+      );
+
+      const plainJson =
+          '{"choices":[{"message":{"content":"{\\"reply\\":\\"Plain\\"}"}}]}';
+      expect(
+        NineRouterClient.extractFromStreamOrJson(plainJson),
+        '{"reply":"Plain"}',
+      );
+    });
+
+    test('createChatCompletion uses stream:true and retries once on transient receiveTimeout',
+        () async {
+      var calls = 0;
+      bool? sawStreamTrue;
+      final dio = Dio();
+      dio.httpClientAdapter = _MockAdapter((options) async {
+        calls++;
+        final body = jsonDecode(options.data as String) as Map<String, dynamic>;
+        sawStreamTrue = body['stream'] as bool?;
+        if (calls == 1) {
+          throw DioException(
+            requestOptions: options,
+            type: DioExceptionType.receiveTimeout,
+          );
+        }
+        return ResponseBody.fromString(
+          'data: {"choices":[{"delta":{"content":"Koneksi berhasil."}}]}\n\ndata: [DONE]\n',
+          200,
+          headers: {
+            Headers.contentTypeHeader: ['text/event-stream'],
+          },
+        );
+      });
+
+      final client = NineRouterClient(dio: dio, retryDelay: Duration.zero);
+      final text = await client.createChatCompletion(
+        baseUrl: 'http://192.168.1.10:20128',
+        apiKey: 'sk-test',
+        model: 'sihemat-fast',
+        userText: 'Tes',
+      );
+
+      expect(calls, 2);
+      expect(sawStreamTrue, isTrue);
+      expect(text, 'Koneksi berhasil.');
+    });
+
+    test('parseStatementPages preserves already-extracted pages when a later page times out',
+        () async {
+      final db = AppDatabase(NativeDatabase.memory());
+      final keys = _MemKeyStore();
+      final onboarding = OnboardingService(db: db, keyStore: keys);
+      final walletService = WalletService(
+        db: db,
+        keyStore: keys,
+        onboarding: onboarding,
+      );
+      final txService = TransactionService(
+        db: db,
+        keyStore: keys,
+        onboarding: onboarding,
+      );
+      final created = await onboarding.createNewFamily(
+        familyName: 'Keluarga Test',
+        adminName: 'Erwin',
+        paydayDay: 25,
+      );
+      final walletId = await walletService.createWallet(
+        familyId: created.familyId,
+        name: 'BCA Pribadi',
+        type: WalletType.bank,
+        visibility: VisibilityScope.personal,
+        initialBalance: 500000,
+        color: 0xFF1565C0,
+      );
+
+      var pageCall = 0;
+      final dio = Dio();
+      dio.httpClientAdapter = _MockAdapter((options) async {
+        pageCall++;
+        if (pageCall == 1) {
+          return ResponseBody.fromString(
+            'data: ${jsonEncode({
+              'choices': [
+                {
+                  'delta': {
+                    'content': jsonEncode({
+                      'detected_bank': 'BCA',
+                      'transactions': [
+                        {
+                          'type': 'expense',
+                          'amount': 45000,
+                          'date': '2026-11-10',
+                          'merchant': 'Kopi Kenangan',
+                          'category_name': 'Makan & Dapur',
+                        },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            })}\n\ndata: [DONE]\n',
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['text/event-stream'],
+            },
+          );
+        }
+        throw DioException(
+          requestOptions: options,
+          type: DioExceptionType.receiveTimeout,
+        );
+      });
+
+      final aiService = AiFinanceService(
+        db: db,
+        keyStore: keys,
+        geminiClient: GeminiInteractionsClient(),
+        nineRouterClient: NineRouterClient(dio: dio, retryDelay: Duration.zero),
+        transactionService: txService,
+      );
+      await aiService.saveConfig(
+        provider: AiProviderType.nineRouter,
+        nineRouterBaseUrl: 'http://192.168.1.10:20128',
+        nineRouterModel: 'sihemat-fast',
+      );
+      final importService = StatementImportService(
+        db: db,
+        aiService: aiService,
+        transactionService: txService,
+        walletService: walletService,
+      );
+
+      final result = await importService.parseStatementPages(
+        familyId: created.familyId,
+        selectedWalletId: walletId,
+        pageImages: [
+          Uint8List.fromList([1, 2, 3]),
+          Uint8List.fromList([4, 5, 6]),
+        ],
+        now: DateTime(2026, 11, 29),
+      );
+
+      expect(result.pagesProcessed, 1);
+      expect(result.items.length, 1);
+      expect(result.items.first.merchant, 'Kopi Kenangan');
+      expect(result.partialWarning, isNotNull);
+      expect(result.partialWarning, contains('halaman 2/2'));
+
+      await db.close();
+    });
+  });
 }
