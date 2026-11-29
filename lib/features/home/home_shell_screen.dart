@@ -22,24 +22,31 @@ class _HomeShellScreenState extends ConsumerState<HomeShellScreen> {
   void _openQuickAddSheet() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
       builder: (sheetCtx) {
         final theme = Theme.of(sheetCtx);
         return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  'Catat Transaksi Cepat',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: Text(
+                    'Catat Transaksi Cepat',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
                 ListTile(
+                  visualDensity: VisualDensity.compact,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                   leading: CircleAvatar(
                     backgroundColor:
                         AppTheme.expenseColor.withValues(alpha: 0.14),
@@ -57,6 +64,8 @@ class _HomeShellScreenState extends ConsumerState<HomeShellScreen> {
                   },
                 ),
                 ListTile(
+                  visualDensity: VisualDensity.compact,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                   leading: CircleAvatar(
                     backgroundColor:
                         AppTheme.transferColor.withValues(alpha: 0.14),
@@ -74,8 +83,10 @@ class _HomeShellScreenState extends ConsumerState<HomeShellScreen> {
                     );
                   },
                 ),
-                const Divider(height: 16),
+                const Divider(height: 14),
                 ListTile(
+                  visualDensity: VisualDensity.compact,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                   leading: CircleAvatar(
                     backgroundColor:
                         Theme.of(sheetCtx).colorScheme.primaryContainer,
@@ -93,6 +104,8 @@ class _HomeShellScreenState extends ConsumerState<HomeShellScreen> {
                   },
                 ),
                 ListTile(
+                  visualDensity: VisualDensity.compact,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                   leading: CircleAvatar(
                     backgroundColor:
                         Theme.of(sheetCtx).colorScheme.secondaryContainer,
@@ -110,6 +123,8 @@ class _HomeShellScreenState extends ConsumerState<HomeShellScreen> {
                   },
                 ),
                 ListTile(
+                  visualDensity: VisualDensity.compact,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                   leading: CircleAvatar(
                     backgroundColor:
                         Theme.of(sheetCtx).colorScheme.tertiaryContainer,

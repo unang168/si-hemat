@@ -621,6 +621,7 @@ class DashboardTab extends ConsumerWidget {
     var selected = currentPayday.clamp(1, 31);
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
       builder: (sheetCtx) {
         return StatefulBuilder(
@@ -630,8 +631,9 @@ class DashboardTab extends ConsumerWidget {
               selected,
             );
             return SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+              top: false,
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
