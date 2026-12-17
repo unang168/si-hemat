@@ -1,4 +1,6 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
@@ -12,6 +14,7 @@ import 'package:si_hemat/core/database/app_database.dart';
 import 'package:si_hemat/core/utils/category_icons.dart';
 import 'package:si_hemat/core/utils/currency_formatter.dart';
 import 'package:si_hemat/core/utils/date_formatter.dart';
+import 'package:si_hemat/features/google_drive/google_drive_models.dart';
 import 'package:si_hemat/features/transactions/transaction_list_tile.dart';
 
 class ReportsTab extends ConsumerStatefulWidget {
@@ -25,21 +28,67 @@ class _ReportsTabState extends ConsumerState<ReportsTab> {
   bool _exporting = false;
   int _touchedPieIndex = -1;
 
-  Future<void> _exportReport({required bool asPdf}) async {
+  Future<void> _exportReport(String format) async {
     final family = ref.read(activeFamilyProvider).value;
     final report = ref.read(monthlyReportProvider).value;
     final txs = ref.read(reportTransactionsProvider).value ?? const [];
+    final scope = ref.read(scopeFilterProvider);
     if (family == null || report == null) return;
+
+    final scopeLabel = scope == VisibilityScope.shared
+        ? 'Keluarga (Shared)'
+        : scope == VisibilityScope.personal
+            ? 'Pribadi (Personal)'
+            : 'Semua (Keluarga + Pribadi)';
 
     setState(() => _exporting = true);
     ref.read(suppressAutoLockProvider.notifier).setSuppressed(true);
     try {
+      final db = ref.read(databaseProvider);
       final exporter = ref.read(reportExportServiceProvider);
-      if (asPdf) {
+      if (format == 'pdf') {
+        final wallets =
+            await db.getWalletsWithBalance(family.id, visibilityFilter: scope);
+        final budgets = await db.getBudgetsWithProgress(
+          family.id,
+          month: report.month,
+          visibilityFilter: scope,
+        );
+        final bills = await db.getRecurringBills(
+          family.id,
+          month: report.month,
+          visibilityFilter: scope,
+        );
         await exporter.exportPdfAndShare(
           familyName: family.name,
           report: report,
           transactions: txs,
+          wallets: wallets,
+          budgets: budgets,
+          bills: bills,
+          scopeLabel: scopeLabel,
+        );
+      } else if (format == 'excel') {
+        final wallets =
+            await db.getWalletsWithBalance(family.id, visibilityFilter: scope);
+        final budgets = await db.getBudgetsWithProgress(
+          family.id,
+          month: report.month,
+          visibilityFilter: scope,
+        );
+        final bills = await db.getRecurringBills(
+          family.id,
+          month: report.month,
+          visibilityFilter: scope,
+        );
+        await exporter.exportExcelAndShare(
+          familyName: family.name,
+          report: report,
+          transactions: txs,
+          wallets: wallets,
+          budgets: budgets,
+          bills: bills,
+          scopeLabel: scopeLabel,
         );
       } else {
         await exporter.exportCsvAndShare(
@@ -57,6 +106,189 @@ class _ReportsTabState extends ConsumerState<ReportsTab> {
       ref.read(suppressAutoLockProvider.notifier).setSuppressed(false);
       if (mounted) setState(() => _exporting = false);
     }
+  }
+
+  Future<void> _uploadToDrive(String kind) async {
+    final family = ref.read(activeFamilyProvider).value;
+    final month = ref.read(reportMonthProvider);
+    final scope = ref.read(scopeFilterProvider);
+    if (family == null) return;
+
+    final drive = ref.read(googleDriveServiceProvider);
+    final cfg = await drive.loadConfig();
+    if (!cfg.isConfigured) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text(
+            'Google Drive & MCP belum dikonfigurasi. Atur koneksi terlebih dahulu.',
+          ),
+          action: SnackBarAction(
+            label: 'Atur',
+            onPressed: () => context.push('/drive-settings'),
+          ),
+        ),
+      );
+      return;
+    }
+
+    PlatformFile? pickedDoc;
+    if (kind == 'custom_pdf') {
+      ref.read(suppressAutoLockProvider.notifier).setSuppressed(true);
+      try {
+        pickedDoc = await FilePicker.pickFile(
+          type: FileType.custom,
+          allowedExtensions: const ['pdf', 'xlsx', 'csv', 'jpg', 'jpeg', 'png'],
+        );
+      } finally {
+        ref.read(suppressAutoLockProvider.notifier).setSuppressed(false);
+      }
+      if (pickedDoc == null || !mounted) return;
+    }
+
+    setState(() => _exporting = true);
+    try {
+      final DriveUploadResult res;
+      if (kind == 'excel') {
+        res = await drive.uploadMonthlyExcelReport(
+          familyId: family.id,
+          month: month,
+          visibilityFilter: scope,
+        );
+      } else if (kind == 'pdf') {
+        res = await drive.uploadMonthlyPdfReport(
+          familyId: family.id,
+          month: month,
+          visibilityFilter: scope,
+        );
+      } else {
+        final bytes = await pickedDoc!.readAsBytes();
+        res = await drive.uploadDocument(
+          bytes: bytes,
+          fileName: pickedDoc.name,
+          subfolder: pickedDoc.name.toLowerCase().endsWith('.pdf')
+              ? 'Mutasi'
+              : 'Dokumen',
+        );
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 6),
+          content: Text(res.message),
+          action: res.webViewLink.isNotEmpty
+              ? SnackBarAction(
+                  label: 'Salin Link',
+                  onPressed: () => Clipboard.setData(
+                    ClipboardData(text: res.webViewLink),
+                  ),
+                )
+              : null,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal upload ke Google Drive: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  Future<void> _showGoogleDriveSheet() async {
+    final month = ref.read(reportMonthProvider);
+    final monthLabel = DateFormatter.formatMonthYear(month);
+    final driveCfg = await ref.read(googleDriveServiceProvider).loadConfig();
+    if (!mounted) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.add_to_drive_rounded),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Google Drive & MCP ($monthLabel)',
+                          style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                        ),
+                        Text(
+                          driveCfg.isConfigured
+                              ? 'Terhubung (${driveCfg.modeLabel}) • Folder: ${driveCfg.folderName}'
+                              : 'Belum terhubung • Ketuk "Pengaturan" di bawah untuk setup 2 menit',
+                          style: Theme.of(ctx).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              ListTile(
+                leading: const Icon(Icons.grid_on_rounded),
+                title: const Text('Generate & Upload Excel / Google Sheets'),
+                subtitle: const Text(
+                  '3 sheet: Ringkasan Cash Flow, Rincian Transaksi (+SUM), Anggaran & Tagihan',
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _uploadToDrive('excel');
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.picture_as_pdf_outlined),
+                title: const Text('Generate & Upload PDF Analisa Cash Flow'),
+                subtitle: const Text(
+                  'Laporan PDF lengkap: KPI, tren 6 bulan, kategori, dompet, & rincian transaksi',
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _uploadToDrive('pdf');
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.upload_file_rounded),
+                title: const Text('Upload File PDF Mutasi / Dokumen Lainnya'),
+                subtitle: const Text(
+                  'Pilih file PDF/Excel/Gambar dari HP untuk diarsipkan ke folder Si-Hemat/Mutasi',
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _uploadToDrive('custom_pdf');
+                },
+              ),
+              const Divider(height: 12),
+              ListTile(
+                leading: const Icon(Icons.settings_outlined),
+                title: const Text('Pengaturan Google Drive & MCP'),
+                subtitle: const Text(
+                  'Atur Google Apps Script MCP gratis atau Remote MCP Server HTTP',
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  context.push('/drive-settings');
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -78,6 +310,11 @@ class _ReportsTabState extends ConsumerState<ReportsTab> {
       appBar: AppBar(
         title: const Text('Laporan Keuangan'),
         actions: [
+          IconButton(
+            tooltip: 'Simpan ke Google Drive (MCP)',
+            icon: const Icon(Icons.add_to_drive_rounded),
+            onPressed: _exporting ? null : _showGoogleDriveSheet,
+          ),
           PopupMenuButton<String>(
             enabled: !_exporting,
             tooltip: 'Export Laporan',
@@ -88,8 +325,23 @@ class _ReportsTabState extends ConsumerState<ReportsTab> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.ios_share_rounded),
-            onSelected: (value) => _exportReport(asPdf: value == 'pdf'),
+            onSelected: (value) {
+              if (value == 'drive') {
+                _showGoogleDriveSheet();
+              } else {
+                _exportReport(value);
+              }
+            },
             itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'excel',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.grid_on_rounded),
+                  title: Text('Export Laporan Excel (.xlsx)'),
+                ),
+              ),
               PopupMenuItem(
                 value: 'pdf',
                 child: ListTile(
@@ -106,6 +358,16 @@ class _ReportsTabState extends ConsumerState<ReportsTab> {
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.table_chart_outlined),
                   title: Text('Export Transaksi CSV'),
+                ),
+              ),
+              PopupMenuDivider(),
+              PopupMenuItem(
+                value: 'drive',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.add_to_drive_rounded),
+                  title: Text('Upload ke Google Drive (MCP)'),
                 ),
               ),
             ],
@@ -253,30 +515,90 @@ class _ReportsTabState extends ConsumerState<ReportsTab> {
                               children: [
                                 Expanded(
                                   child: OutlinedButton.icon(
+                                    style: OutlinedButton.styleFrom(
+                                      minimumSize: const Size(64, 44),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                      ),
+                                    ),
                                     onPressed: _exporting
                                         ? null
-                                        : () => _exportReport(asPdf: true),
+                                        : () => _exportReport('excel'),
                                     icon: const Icon(
-                                      Icons.picture_as_pdf_outlined,
-                                      size: 18,
+                                      Icons.grid_on_rounded,
+                                      size: 16,
                                     ),
-                                    label: const Text('PDF'),
+                                    label: const Text(
+                                      'Excel',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
                                   ),
                                 ),
-                                const SizedBox(width: 10),
+                                const SizedBox(width: 8),
                                 Expanded(
                                   child: OutlinedButton.icon(
+                                    style: OutlinedButton.styleFrom(
+                                      minimumSize: const Size(64, 44),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                      ),
+                                    ),
                                     onPressed: _exporting
                                         ? null
-                                        : () => _exportReport(asPdf: false),
+                                        : () => _exportReport('pdf'),
+                                    icon: const Icon(
+                                      Icons.picture_as_pdf_outlined,
+                                      size: 16,
+                                    ),
+                                    label: const Text(
+                                      'PDF',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: OutlinedButton.icon(
+                                    style: OutlinedButton.styleFrom(
+                                      minimumSize: const Size(64, 44),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                      ),
+                                    ),
+                                    onPressed: _exporting
+                                        ? null
+                                        : () => _exportReport('csv'),
                                     icon: const Icon(
                                       Icons.table_chart_outlined,
-                                      size: 18,
+                                      size: 16,
                                     ),
-                                    label: const Text('CSV'),
+                                    label: const Text(
+                                      'CSV',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
                                   ),
                                 ),
                               ],
+                            ),
+                            const SizedBox(height: 8),
+                            FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(
+                                minimumSize: const Size(64, 46),
+                              ),
+                              onPressed:
+                                  _exporting ? null : _showGoogleDriveSheet,
+                              icon: const Icon(
+                                Icons.add_to_drive_rounded,
+                                size: 18,
+                              ),
+                              label: const Text(
+                                'Simpan Excel / PDF ke Google Drive (MCP)',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           ],
                         ),

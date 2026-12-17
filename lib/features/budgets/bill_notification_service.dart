@@ -42,12 +42,17 @@ class BillNotificationSettings {
   const BillNotificationSettings({
     required this.enabled,
     required this.hour,
+    this.minute = 0,
     this.exactAlarmAllowed = true,
   });
 
   final bool enabled;
   final int hour;
+  final int minute;
   final bool exactAlarmAllowed;
+
+  String get formattedTime =>
+      '${hour.toString().padLeft(2, '0')}:${minute.toString().padLeft(2, '0')}';
 }
 
 /// Pure, deterministic scheduler logic for H-2 and Hari-H recurring bill reminders.
@@ -271,12 +276,16 @@ class BillNotificationService {
         await keyStore.read(SecureStorageKeys.billNotificationsEnabled);
     final hourRaw =
         await keyStore.read(SecureStorageKeys.billNotificationHour);
+    final minuteRaw =
+        await keyStore.read(SecureStorageKeys.billNotificationMinute);
     final enabled = enabledRaw != 'false'; // Enabled by default
     final hour = int.tryParse(hourRaw ?? '') ?? 8;
+    final minute = int.tryParse(minuteRaw ?? '') ?? 0;
     final exactAllowed = await canScheduleExactAlarms();
     return BillNotificationSettings(
       enabled: enabled,
       hour: hour.clamp(0, 23),
+      minute: minute.clamp(0, 59),
       exactAlarmAllowed: exactAllowed,
     );
   }
@@ -334,17 +343,29 @@ class BillNotificationService {
     }
   }
 
-  Future<void> setReminderHour({
+  Future<void> setReminderTime({
     required int hour,
+    required int minute,
     String? familyId,
   }) async {
     await keyStore.write(
       SecureStorageKeys.billNotificationHour,
       hour.clamp(0, 23).toString(),
     );
+    await keyStore.write(
+      SecureStorageKeys.billNotificationMinute,
+      minute.clamp(0, 59).toString(),
+    );
     if (familyId != null) {
       await rescheduleAllForFamily(familyId);
     }
+  }
+
+  Future<void> setReminderHour({
+    required int hour,
+    String? familyId,
+  }) {
+    return setReminderTime(hour: hour, minute: 0, familyId: familyId);
   }
 
   Future<void> cancelAllScheduled() async {
@@ -391,6 +412,7 @@ class BillNotificationService {
       bills: allBills,
       now: DateTime.now(),
       reminderHour: settings.hour,
+      reminderMinute: settings.minute,
     );
 
     var scheduleMode = settings.exactAlarmAllowed
@@ -447,6 +469,7 @@ class BillNotificationService {
       bills: allBills,
       now: DateTime.now(),
       reminderHour: settings.hour,
+      reminderMinute: settings.minute,
     );
   }
 

@@ -231,6 +231,54 @@ class _SecurityBackupScreenState extends ConsumerState<SecurityBackupScreen> {
     }
   }
 
+  Future<void> _pickCustomNotificationTime({
+    required int currentHour,
+    required int currentMinute,
+    required String? familyId,
+  }) async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(hour: currentHour, minute: currentMinute),
+      helpText: 'Pilih Jam Notifikasi Tagihan',
+      cancelText: 'Batal',
+      confirmText: 'Simpan',
+      builder: (ctx, child) {
+        return MediaQuery(
+          data: MediaQuery.of(ctx).copyWith(alwaysUse24HourFormat: true),
+          child: child ?? const SizedBox.shrink(),
+        );
+      },
+    );
+    if (picked == null || !mounted) return;
+    await _applyNotificationTime(
+      hour: picked.hour,
+      minute: picked.minute,
+      familyId: familyId,
+    );
+  }
+
+  Future<void> _applyNotificationTime({
+    required int hour,
+    required int minute,
+    required String? familyId,
+  }) async {
+    await ref.read(billNotificationServiceProvider).setReminderTime(
+          hour: hour,
+          minute: minute,
+          familyId: familyId,
+        );
+    ref.invalidate(billNotificationSettingsProvider);
+    ref.invalidate(upcomingBillRemindersProvider);
+    if (!mounted) return;
+    final hh = hour.toString().padLeft(2, '0');
+    final mm = minute.toString().padLeft(2, '0');
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Jam notifikasi tagihan diatur ke pukul $hh:$mm.'),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -356,32 +404,63 @@ class _SecurityBackupScreenState extends ConsumerState<SecurityBackupScreen> {
                     const Divider(height: 1),
                     ListTile(
                       leading: const Icon(Icons.schedule_rounded),
-                      title: const Text('Jam Notifikasi'),
+                      title: const Text('Jam Notifikasi (Custom)'),
                       subtitle: Text(
-                        'Setiap pukul ${notif.hour.toString().padLeft(2, '0')}:00',
+                        'Setiap pukul ${notif.formattedTime} • Ketuk untuk atur jam & menit bebas',
                       ),
-                      trailing: DropdownButton<int>(
-                        value: [7, 8, 9, 12, 19].contains(notif.hour)
-                            ? notif.hour
-                            : 8,
-                        underline: const SizedBox.shrink(),
-                        items: const [
-                          DropdownMenuItem(value: 7, child: Text('07:00')),
-                          DropdownMenuItem(value: 8, child: Text('08:00')),
-                          DropdownMenuItem(value: 9, child: Text('09:00')),
-                          DropdownMenuItem(value: 12, child: Text('12:00')),
-                          DropdownMenuItem(value: 19, child: Text('19:00')),
-                        ],
-                        onChanged: (v) async {
-                          if (v == null) return;
-                          await ref
-                              .read(billNotificationServiceProvider)
-                              .setReminderHour(
-                                hour: v,
+                      trailing: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(88, 38),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                        ),
+                        onPressed: _busy
+                            ? null
+                            : () => _pickCustomNotificationTime(
+                                  currentHour: notif.hour,
+                                  currentMinute: notif.minute,
+                                  familyId: family?.id,
+                                ),
+                        icon: const Icon(Icons.edit_outlined, size: 16),
+                        label: Text(notif.formattedTime),
+                      ),
+                      onTap: _busy
+                          ? null
+                          : () => _pickCustomNotificationTime(
+                                currentHour: notif.hour,
+                                currentMinute: notif.minute,
                                 familyId: family?.id,
-                              );
-                          ref.invalidate(billNotificationSettingsProvider);
-                        },
+                              ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          for (final preset in const [
+                            (7, 0),
+                            (8, 0),
+                            (9, 0),
+                            (12, 0),
+                            (19, 0),
+                            (21, 0),
+                          ])
+                            ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(
+                                '${preset.$1.toString().padLeft(2, '0')}:${preset.$2.toString().padLeft(2, '0')}',
+                              ),
+                              selected: notif.hour == preset.$1 &&
+                                  notif.minute == preset.$2,
+                              onSelected: _busy
+                                  ? null
+                                  : (_) => _applyNotificationTime(
+                                        hour: preset.$1,
+                                        minute: preset.$2,
+                                        familyId: family?.id,
+                                      ),
+                            ),
+                        ],
                       ),
                     ),
                     if (!notif.exactAlarmAllowed) ...[
@@ -438,7 +517,7 @@ class _SecurityBackupScreenState extends ConsumerState<SecurityBackupScreen> {
                             ? (notif.exactAlarmAllowed
                                 ? 'Mode Alarm Tepat Waktu aktif • Tambah tagihan rutin di tab Anggaran'
                                 : 'Mode Alarm Hemat Baterai (±1 jam)')
-                            : 'Berikutnya: ${upcomingReminders.first.billName} • ${DateFormatter.formatShortDate(upcomingReminders.first.scheduledAt)} ${upcomingReminders.first.scheduledAt.hour.toString().padLeft(2, '0')}:00 (${notif.exactAlarmAllowed ? 'Tepat Waktu' : 'Rentang ±1 jam'})',
+                            : 'Berikutnya: ${upcomingReminders.first.billName} • ${DateFormatter.formatShortDate(upcomingReminders.first.scheduledAt)} ${upcomingReminders.first.scheduledAt.hour.toString().padLeft(2, '0')}:${upcomingReminders.first.scheduledAt.minute.toString().padLeft(2, '0')} (${notif.exactAlarmAllowed ? 'Tepat Waktu' : 'Rentang ±1 jam'})',
                       ),
                     ),
                     const Divider(height: 1),
@@ -732,6 +811,16 @@ class _SecurityBackupScreenState extends ConsumerState<SecurityBackupScreen> {
                 ),
                 const Divider(height: 1),
                 ListTile(
+                  leading: const Icon(Icons.add_to_drive_rounded),
+                  title: const Text('Google Drive & MCP (Excel / PDF)'),
+                  subtitle: const Text(
+                    'Generate laporan Excel / Sheets & upload PDF mutasi atau cash flow',
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => context.push('/drive-settings'),
+                ),
+                const Divider(height: 1),
+                ListTile(
                   leading: const Icon(Icons.wifi_rounded),
                   title: const Text('Sync Keluarga (Wi-Fi Lokal)'),
                   subtitle: const Text('Sinkronkan data bersama di Wi-Fi sama'),
@@ -744,7 +833,7 @@ class _SecurityBackupScreenState extends ConsumerState<SecurityBackupScreen> {
           const SizedBox(height: 16),
           Center(
             child: Text(
-              'Si-Hemat v1.3.1 • Offline-First Family Finance + Gemini / 9Router AI',
+              'Si-Hemat v1.4.0 • Offline-First Family Finance + AI & Google Drive MCP',
               style: theme.textTheme.labelSmall?.copyWith(
                 color: colors.onSurfaceVariant,
               ),

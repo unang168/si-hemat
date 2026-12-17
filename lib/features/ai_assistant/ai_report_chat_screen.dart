@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -25,11 +26,13 @@ class _AiReportChatScreenState extends ConsumerState<AiReportChatScreen> {
   VoiceInputStatus _voiceStatus = VoiceInputStatus.idle;
   String _voicePrefix = '';
   bool _sending = false;
+  bool _uploadingDrive = false;
   String? _error;
 
   static const List<String> _quickPrompts = [
     'Buat evaluasi keuangan keluarga bulan ini dan beri 3 saran hemat praktis.',
-    'Pengeluaran paling besar bulan ini di kategori apa saja?',
+    'Analisa cash flow bulan ini lalu generate laporan Excel & upload ke Google Drive.',
+    'Buatkan analisa cash flow PDF bulan ini dan upload ke Google Drive.',
     'Apakah anggaran bulan ini masih aman atau ada yang over budget?',
     'Bandingkan pengeluaran bulan ini dengan bulan lalu.',
   ];
@@ -120,12 +123,80 @@ class _AiReportChatScreenState extends ConsumerState<AiReportChatScreen> {
             question: text,
             month: month,
             visibilityFilter: scope,
+            googleDriveService: ref.read(googleDriveServiceProvider),
           );
       _scrollToBottom();
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     } finally {
       if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _uploadAnalysisToDrive({
+    required String analysisText,
+    required bool asExcel,
+  }) async {
+    final family = ref.read(activeFamilyProvider).value;
+    if (family == null || _uploadingDrive) return;
+
+    final drive = ref.read(googleDriveServiceProvider);
+    final cfg = await drive.loadConfig();
+    if (!cfg.isConfigured) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text(
+            'Google Drive & MCP belum diatur. Buka pengaturan untuk setup 2 menit.',
+          ),
+          action: SnackBarAction(
+            label: 'Atur',
+            onPressed: () => context.push('/drive-settings'),
+          ),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _uploadingDrive = true);
+    try {
+      final month = ref.read(reportMonthProvider);
+      final scope = ref.read(scopeFilterProvider);
+      final res = asExcel
+          ? await drive.uploadMonthlyExcelReport(
+              familyId: family.id,
+              month: month,
+              visibilityFilter: scope,
+              aiAnalysisText: analysisText,
+            )
+          : await drive.uploadMonthlyPdfReport(
+              familyId: family.id,
+              month: month,
+              visibilityFilter: scope,
+              aiAnalysisText: analysisText,
+            );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 6),
+          content: Text(res.message),
+          action: res.webViewLink.isNotEmpty
+              ? SnackBarAction(
+                  label: 'Salin Link',
+                  onPressed: () => Clipboard.setData(
+                    ClipboardData(text: res.webViewLink),
+                  ),
+                )
+              : null,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal upload ke Google Drive: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _uploadingDrive = false);
     }
   }
 
@@ -164,6 +235,11 @@ class _AiReportChatScreenState extends ConsumerState<AiReportChatScreen> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'Google Drive & MCP',
+            icon: const Icon(Icons.add_to_drive_rounded),
+            onPressed: () => context.push('/drive-settings'),
+          ),
           IconButton(
             tooltip: 'Bersihkan Riwayat Chat',
             icon: const Icon(Icons.delete_sweep_outlined),
@@ -301,7 +377,7 @@ class _AiReportChatScreenState extends ConsumerState<AiReportChatScreen> {
                           vertical: 10,
                         ),
                         constraints: BoxConstraints(
-                          maxWidth: MediaQuery.of(ctx).size.width * 0.84,
+                          maxWidth: MediaQuery.of(ctx).size.width * 0.86,
                         ),
                         decoration: BoxDecoration(
                           color: isUser
@@ -309,11 +385,60 @@ class _AiReportChatScreenState extends ConsumerState<AiReportChatScreen> {
                               : colors.surfaceContainerHigh,
                           borderRadius: BorderRadius.circular(16),
                         ),
-                        child: SelectableText(
-                          msg.content,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: isUser ? colors.onPrimary : colors.onSurface,
-                          ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SelectableText(
+                              msg.content,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: isUser
+                                    ? colors.onPrimary
+                                    : colors.onSurface,
+                              ),
+                            ),
+                            if (!isUser) ...[
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: [
+                                  ActionChip(
+                                    visualDensity: VisualDensity.compact,
+                                    avatar: const Icon(
+                                      Icons.grid_on_rounded,
+                                      size: 15,
+                                    ),
+                                    label: Text(
+                                      _uploadingDrive
+                                          ? 'Mengunggah...'
+                                          : 'Excel -> Drive',
+                                    ),
+                                    onPressed: _uploadingDrive
+                                        ? null
+                                        : () => _uploadAnalysisToDrive(
+                                              analysisText: msg.content,
+                                              asExcel: true,
+                                            ),
+                                  ),
+                                  ActionChip(
+                                    visualDensity: VisualDensity.compact,
+                                    avatar: const Icon(
+                                      Icons.picture_as_pdf_outlined,
+                                      size: 15,
+                                    ),
+                                    label: const Text('PDF -> Drive'),
+                                    onPressed: _uploadingDrive
+                                        ? null
+                                        : () => _uploadAnalysisToDrive(
+                                              analysisText: msg.content,
+                                              asExcel: false,
+                                            ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                     );

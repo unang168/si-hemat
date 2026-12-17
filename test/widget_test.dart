@@ -11,6 +11,10 @@ import 'package:si_hemat/core/security/secure_storage_service.dart';
 import 'package:si_hemat/features/ai_assistant/ai_chat_input_screen.dart';
 import 'package:si_hemat/features/ai_assistant/ai_models.dart';
 import 'package:si_hemat/features/ai_assistant/ai_statement_import_screen.dart';
+import 'package:si_hemat/features/budgets/bill_notification_service.dart';
+import 'package:si_hemat/features/google_drive/google_drive_models.dart';
+import 'package:si_hemat/features/google_drive/google_drive_settings_screen.dart';
+import 'package:si_hemat/features/settings/security_backup_screen.dart';
 import 'package:si_hemat/main.dart';
 
 class _TestKeyStore implements SecureKeyStore {
@@ -276,5 +280,85 @@ void main() {
     expect(cameraFinder, findsOneWidget);
     expect(tester.getSize(galleryFinder).width, greaterThan(40));
     expect(tester.getSize(cameraFinder).width, greaterThan(20));
+  });
+
+  testWidgets(
+      'v1.4.0: GoogleDriveSettingsScreen renders cleanly on 360dp screen',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          secureKeyStoreProvider.overrideWithValue(_TestKeyStore()),
+          driveBridgeConfigProvider.overrideWith(
+            (ref) async => const DriveBridgeConfig(
+              mode: DriveBridgeMode.appsScript,
+              endpointUrl: '',
+              authToken: '',
+              folderName: 'Si-Hemat',
+              folderId: '',
+              mcpUploadTool: '',
+              convertExcelToSheets: true,
+            ),
+          ),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.dark(),
+          home: const GoogleDriveSettingsScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Google Drive & MCP'), findsOneWidget);
+    expect(find.text('Salin Script MCP'), findsOneWidget);
+    expect(find.text('Simpan & Tes Koneksi MCP'), findsOneWidget);
+  });
+
+  testWidgets(
+      'v1.4.0: SecurityBackupScreen renders custom HH:mm notification time cleanly on 360dp screen',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          secureKeyStoreProvider.overrideWithValue(_TestKeyStore()),
+          activeFamilyProvider.overrideWith((ref) => Stream.value(null)),
+          familyMembersProvider.overrideWith((ref) => Stream.value(const [])),
+          appLockStatusProvider.overrideWith(
+            (ref) async => const AppLockStatus(
+              lockEnabled: false,
+              biometricEnabled: false,
+              biometricAvailable: false,
+            ),
+          ),
+          billNotificationSettingsProvider.overrideWith(
+            (ref) async => const BillNotificationSettings(
+              enabled: true,
+              hour: 6,
+              minute: 45,
+              exactAlarmAllowed: true,
+            ),
+          ),
+          upcomingBillRemindersProvider.overrideWith((ref) async => const []),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.dark(),
+          home: const SecurityBackupScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Jam Notifikasi (Custom)'), findsOneWidget);
+    expect(find.text('06:45'), findsOneWidget);
   });
 }

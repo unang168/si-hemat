@@ -20,12 +20,21 @@ class SecureStorageKeys {
   static const String nineRouterModel = 'sihemat_9router_model';
   static const String billNotificationsEnabled = 'sihemat_bill_notif_enabled';
   static const String billNotificationHour = 'sihemat_bill_notif_hour';
+  static const String billNotificationMinute = 'sihemat_bill_notif_minute';
   static const String pinHash = 'sihemat_pin_hash';
   static const String appLockEnabled = 'sihemat_app_lock_enabled';
   static const String biometricEnabled = 'sihemat_biometric_enabled';
   static const String themeMode = 'sihemat_theme_mode';
   static const String autoLockSeconds = 'sihemat_auto_lock_seconds';
   static const String walletBankHints = 'sihemat_wallet_bank_hints';
+  static const String driveBridgeMode = 'sihemat_drive_bridge_mode';
+  static const String driveEndpointUrl = 'sihemat_drive_endpoint_url';
+  static const String driveAuthToken = 'sihemat_drive_auth_token';
+  static const String driveFolderName = 'sihemat_drive_folder_name';
+  static const String driveFolderId = 'sihemat_drive_folder_id';
+  static const String driveMcpUploadTool = 'sihemat_drive_mcp_upload_tool';
+  static const String driveConvertExcelToSheets =
+      'sihemat_drive_convert_sheets';
 }
 
 class FlutterSecureKeyStore implements SecureKeyStore {

@@ -1,6 +1,5 @@
-import 'dart:typed_data';
-
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
@@ -39,9 +38,11 @@ class _AiStatementImportScreenState
   bool _processing = false;
   bool _cancelled = false;
   bool _saving = false;
+  bool _uploadingDrive = false;
   StatementImportProgress? _progress;
   String? _error;
   String? _sourceLabel;
+  List<({String name, Uint8List bytes})> _pickedPdfArchives = const [];
 
   StatementImportResult? _result;
   List<StatementDraftItem> _items = const [];
@@ -140,6 +141,7 @@ class _AiStatementImportScreenState
       _error = null;
       _result = null;
       _items = const [];
+      _pickedPdfArchives = const [];
       _dismissedMismatchBanner = false;
       _sourceLabel = pickedFiles.length == 1
           ? 'File: ${pickedFiles.first.name}'
@@ -161,6 +163,7 @@ class _AiStatementImportScreenState
 
     try {
       final pageImages = <Uint8List>[];
+      final pdfArchives = <({String name, Uint8List bytes})>[];
       var pdfCount = 0;
       var imageCount = 0;
 
@@ -174,6 +177,7 @@ class _AiStatementImportScreenState
 
         if (_isPdfFile(file, bytes)) {
           pdfCount++;
+          pdfArchives.add((name: file.name, bytes: bytes));
           var passwordAttempt = 0;
           final renderedPages = await PdfStatementRenderer.renderPdfToJpegs(
             pdfBytes: bytes,
@@ -236,6 +240,10 @@ class _AiStatementImportScreenState
         return;
       }
 
+      if (pdfArchives.isNotEmpty && mounted) {
+        setState(() => _pickedPdfArchives = pdfArchives);
+      }
+
       if (pdfCount > 0 && imageCount > 0) {
         _sourceLabel = '$pdfCount PDF + $imageCount gambar (${pageImages.length} halaman)';
       } else if (pdfCount == 1 && pickedFiles.length == 1) {
@@ -296,6 +304,7 @@ class _AiStatementImportScreenState
       _error = null;
       _result = null;
       _items = const [];
+      _pickedPdfArchives = const [];
       _dismissedMismatchBanner = false;
       _sourceLabel = fromCamera
           ? 'Foto Kamera (1 gambar)'
@@ -448,6 +457,84 @@ class _AiStatementImportScreenState
     }
   }
 
+  Future<void> _archivePdfToDrive() async {
+    if (_uploadingDrive) return;
+    final drive = ref.read(googleDriveServiceProvider);
+    final cfg = await drive.loadConfig();
+    if (!cfg.isConfigured) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text(
+            'Google Drive & MCP belum dikonfigurasi. Atur koneksi terlebih dahulu.',
+          ),
+          action: SnackBarAction(
+            label: 'Atur',
+            onPressed: () => context.push('/drive-settings'),
+          ),
+        ),
+      );
+      return;
+    }
+
+    var targets = _pickedPdfArchives;
+    if (targets.isEmpty) {
+      ref.read(suppressAutoLockProvider.notifier).setSuppressed(true);
+      PlatformFile? picked;
+      try {
+        picked = await FilePicker.pickFile(
+          type: FileType.custom,
+          allowedExtensions: const ['pdf'],
+        );
+      } finally {
+        ref.read(suppressAutoLockProvider.notifier).setSuppressed(false);
+      }
+      if (picked == null || !mounted) return;
+      final bytes = await picked.readAsBytes();
+      if (bytes.isEmpty || !mounted) return;
+      targets = [(name: picked.name, bytes: bytes)];
+    }
+
+    setState(() => _uploadingDrive = true);
+    try {
+      String? lastLink;
+      for (final pdf in targets) {
+        final res = await drive.uploadDocument(
+          bytes: pdf.bytes,
+          fileName: pdf.name,
+          mimeType: 'application/pdf',
+          subfolder: 'Mutasi',
+        );
+        if (res.webViewLink.isNotEmpty) lastLink = res.webViewLink;
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 6),
+          content: Text(
+            targets.length == 1
+                ? 'PDF "${targets.first.name}" berhasil diarsipkan ke Google Drive (Mutasi)!'
+                : '${targets.length} file PDF mutasi berhasil diarsipkan ke Google Drive (Mutasi)!',
+          ),
+          action: lastLink != null
+              ? SnackBarAction(
+                  label: 'Salin Link',
+                  onPressed: () =>
+                      Clipboard.setData(ClipboardData(text: lastLink!)),
+                )
+              : null,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal upload PDF ke Google Drive: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _uploadingDrive = false);
+    }
+  }
+
   Future<void> _editItem(
     int index,
     List<Wallet> wallets,
@@ -520,6 +607,11 @@ class _AiStatementImportScreenState
       appBar: AppBar(
         title: const Text('Import Mutasi (PDF / Gambar)'),
         actions: [
+          IconButton(
+            tooltip: 'Google Drive & MCP',
+            icon: const Icon(Icons.add_to_drive_rounded),
+            onPressed: () => context.push('/drive-settings'),
+          ),
           IconButton(
             tooltip: 'Pengaturan AI',
             icon: const Icon(Icons.settings_outlined),
@@ -829,6 +921,28 @@ class _AiStatementImportScreenState
                       ],
                     ),
                   ],
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed: (_processing || _uploadingDrive)
+                        ? null
+                        : _archivePdfToDrive,
+                    icon: _uploadingDrive
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.add_to_drive_rounded, size: 18),
+                    label: Text(
+                      _uploadingDrive
+                          ? 'Mengunggah PDF ke Google Drive...'
+                          : (_pickedPdfArchives.isNotEmpty
+                              ? 'Arsipkan ${_pickedPdfArchives.length} PDF Mutasi ke Google Drive'
+                              : 'Upload Arsip PDF Mutasi ke Google Drive (MCP)'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                   const SizedBox(height: 10),
                   Text(
                     'Privasi: Password PDF dibuka 100% lokal di HP. Halaman mutasi hanya dikirim ke provider AI pilihan Anda (${config?.activeProviderLabel ?? 'Gemini / 9Router'}).',

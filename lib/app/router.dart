@@ -13,6 +13,7 @@ import 'package:si_hemat/features/categories/categories_screen.dart';
 import 'package:si_hemat/features/family_sync/family_qr_screen.dart';
 import 'package:si_hemat/features/family_sync/qr_scanner_screen.dart';
 import 'package:si_hemat/features/family_sync/wifi_sync_screen.dart';
+import 'package:si_hemat/features/google_drive/google_drive_settings_screen.dart';
 import 'package:si_hemat/features/home/home_shell_screen.dart';
 import 'package:si_hemat/features/onboarding/onboarding_screen.dart';
 import 'package:si_hemat/features/settings/ai_settings_screen.dart';
@@ -67,6 +68,10 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/ai-settings',
         builder: (context, state) => const AiSettingsScreen(),
+      ),
+      GoRoute(
+        path: '/drive-settings',
+        builder: (context, state) => const GoogleDriveSettingsScreen(),
       ),
       GoRoute(
         path: '/security-backup',

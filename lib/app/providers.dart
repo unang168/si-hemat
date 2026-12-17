@@ -13,6 +13,9 @@ import 'package:si_hemat/features/budgets/bill_notification_service.dart';
 import 'package:si_hemat/features/budgets/budget_bill_service.dart';
 import 'package:si_hemat/features/categories/category_service.dart';
 import 'package:si_hemat/features/family_sync/wifi_lan_sync_service.dart';
+import 'package:si_hemat/features/google_drive/google_drive_models.dart';
+import 'package:si_hemat/features/google_drive/google_drive_service.dart';
+import 'package:si_hemat/features/google_drive/mcp_drive_client.dart';
 import 'package:si_hemat/features/onboarding/onboarding_service.dart';
 import 'package:si_hemat/features/reports/report_export_service.dart';
 import 'package:si_hemat/features/settings/backup_service.dart';
@@ -90,6 +93,23 @@ final budgetBillServiceProvider = Provider<BudgetBillService>((ref) {
 
 final reportExportServiceProvider = Provider<ReportExportService>((ref) {
   return const ReportExportService();
+});
+
+final mcpDriveClientProvider = Provider<McpDriveClient>((ref) {
+  return McpDriveClient();
+});
+
+final googleDriveServiceProvider = Provider<GoogleDriveService>((ref) {
+  return GoogleDriveService(
+    db: ref.watch(databaseProvider),
+    keyStore: ref.watch(secureKeyStoreProvider),
+    reportExporter: ref.watch(reportExportServiceProvider),
+    client: ref.watch(mcpDriveClientProvider),
+  );
+});
+
+final driveBridgeConfigProvider = FutureProvider<DriveBridgeConfig>((ref) {
+  return ref.watch(googleDriveServiceProvider).loadConfig();
 });
 
 final geminiClientProvider = Provider<GeminiInteractionsClient>((ref) {

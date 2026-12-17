@@ -9,8 +9,17 @@ import 'package:si_hemat/core/utils/date_formatter.dart';
 import 'package:si_hemat/features/ai_assistant/ai_models.dart';
 import 'package:si_hemat/features/ai_assistant/gemini_client.dart';
 import 'package:si_hemat/features/ai_assistant/nine_router_client.dart';
+import 'package:si_hemat/features/google_drive/google_drive_service.dart';
 import 'package:si_hemat/features/transactions/transaction_service.dart';
 import 'package:uuid/uuid.dart';
+
+enum DriveChatIntent {
+  none,
+  uploadExcel,
+  uploadPdf,
+  uploadBoth,
+  listFiles,
+}
 
 class AiFinanceService {
   AiFinanceService({
@@ -412,11 +421,58 @@ Aturan ketat:
   // 3. Deterministic Financial Q&A & Monthly Evaluation Coach
   // ---------------------------------------------------------------------------
 
+  /// Deterministically detects whether the user's chat/voice command asks to
+  /// generate & upload reports to Google Drive (Excel/Sheets/PDF) or list Drive files.
+  static DriveChatIntent detectDriveIntent(String rawQuestion) {
+    final q = rawQuestion.toLowerCase();
+    final mentionsDrive = q.contains('drive') ||
+        q.contains('gdrive') ||
+        q.contains('mcp') ||
+        q.contains('google sheet') ||
+        q.contains('gsheet') ||
+        q.contains('spreadsheet');
+    final mentionsAction = q.contains('upload') ||
+        q.contains('unggah') ||
+        q.contains('simpan') ||
+        q.contains('kirim') ||
+        q.contains('export') ||
+        q.contains('ekspor') ||
+        q.contains('buatkan') ||
+        q.contains('buat ') ||
+        q.contains('generate');
+
+    final wantsList = mentionsDrive &&
+        (q.contains('daftar file') ||
+            q.contains('list file') ||
+            q.contains('lihat file') ||
+            q.contains('cek file') ||
+            q.contains('arsip di drive'));
+    if (wantsList) return DriveChatIntent.listFiles;
+
+    if (!mentionsDrive && !mentionsAction) return DriveChatIntent.none;
+
+    final wantsExcel = q.contains('excel') ||
+        q.contains('xlsx') ||
+        q.contains('spreadsheet') ||
+        q.contains('google sheet') ||
+        q.contains('gsheet');
+    final wantsPdf = q.contains('pdf');
+
+    if (mentionsDrive || (mentionsAction && (wantsExcel || wantsPdf))) {
+      if (wantsExcel && wantsPdf) return DriveChatIntent.uploadBoth;
+      if (wantsExcel) return DriveChatIntent.uploadExcel;
+      if (wantsPdf) return DriveChatIntent.uploadPdf;
+      if (mentionsDrive && mentionsAction) return DriveChatIntent.uploadPdf;
+    }
+    return DriveChatIntent.none;
+  }
+
   Future<String> askFinancialQuestion({
     required String familyId,
     required String question,
     required DateTime month,
     String? visibilityFilter,
+    GoogleDriveService? googleDriveService,
   }) async {
     final config = await loadConfig();
     final trimmedQ = question.trim();
@@ -430,6 +486,45 @@ Aturan ketat:
       content: trimmedQ,
     );
 
+    final driveIntent = detectDriveIntent(trimmedQ);
+
+    // Fast path: user only asks to list files in Google Drive without requiring LLM quota
+    if (driveIntent == DriveChatIntent.listFiles && googleDriveService != null) {
+      final driveCfg = await googleDriveService.loadConfig();
+      String reply;
+      if (!driveCfg.isConfigured) {
+        reply =
+            'Google Drive & MCP belum dikonfigurasi. Ketuk ikon Google Drive di kanan atas untuk memasang koneksi Google Apps Script MCP gratis atau Remote MCP Server.';
+      } else {
+        try {
+          final files = await googleDriveService.listRecentFiles(limit: 10);
+          if (files.isEmpty) {
+            reply =
+                'Folder Google Drive "${driveCfg.folderName}" terhubung, namun belum ada file laporan tersimpan.';
+          } else {
+            final sb = StringBuffer(
+              'Daftar ${files.length} file terbaru di Google Drive (${driveCfg.folderName}):\n',
+            );
+            for (final f in files) {
+              sb.writeln('- ${f.name} (${f.folderName ?? driveCfg.folderName})');
+              if (f.webViewLink.isNotEmpty) {
+                sb.writeln('  ${f.webViewLink}');
+              }
+            }
+            reply = sb.toString().trim();
+          }
+        } catch (e) {
+          reply = 'Gagal mengambil daftar file dari Google Drive MCP: $e';
+        }
+      }
+      await db.insertAiChatMessage(
+        id: _uuid.v4(),
+        role: 'assistant',
+        content: reply,
+      );
+      return reply;
+    }
+
     final contextSnapshot = await buildDeterministicContext(
       familyId: familyId,
       month: month,
@@ -442,6 +537,7 @@ ATURAN WAJIB:
 - Seluruh angka yang kamu sebutkan HARUS berasal persis dari RINGKASAN DATA SQLITE yang diberikan. Dilarang mengarang angka atau membuat asumsi saldo fiktif.
 - Gunakan format Rupiah yang mudah dibaca (mis. Rp 1.500.000).
 - Berikan jawaban ringkas, terstruktur (poin-poin jika perlu), dan langsung actionable untuk keluarga.
+- Jika pengguna meminta generate/upload laporan Excel atau PDF ke Google Drive, fokuskan jawaban pada ringkasan analisa cash flow yang rapi karena aplikasi Si-Hemat akan otomatis mengeksekusi upload MCP Google Drive setelah jawabanmu selesai.
 ''';
 
     final prompt = '''
@@ -452,12 +548,57 @@ PERTANYAAN PENGGUNA:
 $trimmedQ
 ''';
 
-    final answer = await _runPrompt(
+    var answer = await _runPrompt(
       config: config,
       systemInstruction: systemInstruction,
       userText: prompt,
       maxOutputTokens: 1200,
     );
+
+    if (driveIntent != DriveChatIntent.none && googleDriveService != null) {
+      final driveCfg = await googleDriveService.loadConfig();
+      if (!driveCfg.isConfigured) {
+        answer = '$answer\n\n'
+            '---\n'
+            'Google Drive & MCP belum dikonfigurasi. Ketuk ikon Google Drive di kanan atas untuk mengatur koneksi (Apps Script gratis 2 menit atau Remote MCP Server), lalu tekan tombol "Excel -> Drive" atau "PDF -> Drive" di bawah pesan ini.';
+      } else {
+        final uploadNotes = <String>[];
+        try {
+          if (driveIntent == DriveChatIntent.uploadExcel ||
+              driveIntent == DriveChatIntent.uploadBoth) {
+            final res = await googleDriveService.uploadMonthlyExcelReport(
+              familyId: familyId,
+              month: month,
+              visibilityFilter: visibilityFilter,
+              aiAnalysisText: answer,
+            );
+            uploadNotes.add(
+              '• ${res.message}${res.webViewLink.isNotEmpty ? '\n  Link: ${res.webViewLink}' : ''}',
+            );
+          }
+          if (driveIntent == DriveChatIntent.uploadPdf ||
+              driveIntent == DriveChatIntent.uploadBoth) {
+            final res = await googleDriveService.uploadMonthlyPdfReport(
+              familyId: familyId,
+              month: month,
+              visibilityFilter: visibilityFilter,
+              aiAnalysisText: answer,
+            );
+            uploadNotes.add(
+              '• ${res.message}${res.webViewLink.isNotEmpty ? '\n  Link: ${res.webViewLink}' : ''}',
+            );
+          }
+        } catch (e) {
+          uploadNotes.add('• Gagal upload ke Google Drive MCP: $e');
+        }
+        if (uploadNotes.isNotEmpty) {
+          answer = '$answer\n\n'
+              '---\n'
+              'Status Google Drive MCP:\n'
+              '${uploadNotes.join('\n')}';
+        }
+      }
+    }
 
     await db.insertAiChatMessage(
       id: _uuid.v4(),
