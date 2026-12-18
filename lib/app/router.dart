@@ -19,6 +19,7 @@ import 'package:si_hemat/features/onboarding/onboarding_screen.dart';
 import 'package:si_hemat/features/settings/ai_settings_screen.dart';
 import 'package:si_hemat/features/settings/lock_screen.dart';
 import 'package:si_hemat/features/settings/security_backup_screen.dart';
+import 'package:si_hemat/features/transactions/transaction_archive_screen.dart';
 import 'package:si_hemat/features/transactions/transaction_form_screen.dart';
 import 'package:si_hemat/features/wallets/wallets_screen.dart';
 
@@ -64,6 +65,10 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           final tx = state.extra as Transaction?;
           return TransactionFormScreen(existing: tx);
         },
+      ),
+      GoRoute(
+        path: '/transactions/archive',
+        builder: (context, state) => const TransactionArchiveScreen(),
       ),
       GoRoute(
         path: '/ai-settings',

@@ -8,6 +8,7 @@ import 'package:si_hemat/app/providers.dart';
 import 'package:si_hemat/app/theme/app_theme.dart';
 import 'package:si_hemat/core/database/app_database.dart';
 import 'package:si_hemat/core/utils/date_formatter.dart';
+import 'package:si_hemat/features/transactions/transaction_archive_screen.dart';
 
 class SecurityBackupScreen extends ConsumerStatefulWidget {
   const SecurityBackupScreen({super.key});
@@ -289,6 +290,8 @@ class _SecurityBackupScreenState extends ConsumerState<SecurityBackupScreen> {
         ref.watch(upcomingBillRemindersProvider).value ?? const [];
     final themeMode = ref.watch(themeModeProvider);
     final autoLockSec = ref.watch(autoLockSecondsProvider);
+    final archiveRetentionDays = ref.watch(archiveRetentionDaysProvider);
+    final restorableArchiveCount = ref.watch(restorableArchiveCountProvider);
     final family = ref.watch(activeFamilyProvider).value;
     final members = ref.watch(familyMembersProvider).value ?? const [];
 
@@ -608,6 +611,90 @@ class _SecurityBackupScreenState extends ConsumerState<SecurityBackupScreen> {
             ),
           ),
 
+          // Archive & Restore Policy Section
+          const SizedBox(height: 20),
+          Text(
+            'Arsip Transaksi Terhapus',
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.history_toggle_off_rounded),
+                  title: const Text('Batas Waktu Pemulihan Arsip'),
+                  subtitle: Text(
+                    '$archiveRetentionDays hari • Lewat dari $archiveRetentionDays hari tidak bisa diaktifkan kembali',
+                  ),
+                  trailing: FilledButton.tonal(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(76, 36),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    onPressed: () async {
+                      final chosen = await showArchiveRetentionDialog(
+                        context,
+                        currentDays: archiveRetentionDays,
+                      );
+                      if (chosen == null || !context.mounted) return;
+                      await ref
+                          .read(archiveRetentionDaysProvider.notifier)
+                          .setDays(chosen);
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            'Batas pemulihan arsip diubah ke $chosen hari.',
+                          ),
+                        ),
+                      );
+                    },
+                    child: Text('$archiveRetentionDays hari'),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final preset in const [3, 7, 14, 30])
+                        ChoiceChip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text('$preset hari'),
+                          selected: archiveRetentionDays == preset,
+                          onSelected: (_) async {
+                            await ref
+                                .read(archiveRetentionDaysProvider.notifier)
+                                .setDays(preset);
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: Badge.count(
+                    isLabelVisible: restorableArchiveCount > 0,
+                    count: restorableArchiveCount,
+                    child: const Icon(Icons.inventory_2_outlined),
+                  ),
+                  title: const Text('Buka Panel Arsip Transaksi'),
+                  subtitle: Text(
+                    restorableArchiveCount > 0
+                        ? '$restorableArchiveCount transaksi terhapus masih bisa dipulihkan'
+                        : 'Lihat riwayat transaksi yang dihapus & pulihkan jika perlu',
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => context.push('/transactions/archive'),
+                ),
+              ],
+            ),
+          ),
+
           // Family & Member Profile section
           if (family != null) ...[
             const SizedBox(height: 20),
@@ -833,7 +920,7 @@ class _SecurityBackupScreenState extends ConsumerState<SecurityBackupScreen> {
           const SizedBox(height: 16),
           Center(
             child: Text(
-              'Si-Hemat v1.4.0 • Offline-First Family Finance + AI & Google Drive MCP',
+              'Si-Hemat v1.5.0 • Offline-First Family Finance + AI & Google Drive MCP',
               style: theme.textTheme.labelSmall?.copyWith(
                 color: colors.onSurfaceVariant,
               ),

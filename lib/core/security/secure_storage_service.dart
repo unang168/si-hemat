@@ -35,6 +35,7 @@ class SecureStorageKeys {
   static const String driveMcpUploadTool = 'sihemat_drive_mcp_upload_tool';
   static const String driveConvertExcelToSheets =
       'sihemat_drive_convert_sheets';
+  static const String archiveRetentionDays = 'sihemat_archive_retention_days';
 }
 
 class FlutterSecureKeyStore implements SecureKeyStore {

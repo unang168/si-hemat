@@ -11,11 +11,19 @@ class TransactionListTile extends StatelessWidget {
     required this.item,
     required this.hideBalance,
     this.onTap,
+    this.onLongPress,
+    this.selectionMode = false,
+    this.selected = false,
+    this.selectionEnabled = true,
   });
 
   final TransactionWithDetails item;
   final bool hideBalance;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  final bool selectionMode;
+  final bool selected;
+  final bool selectionEnabled;
 
   @override
   Widget build(BuildContext context) {
@@ -67,12 +75,28 @@ class TransactionListTile extends StatelessWidget {
 
     return ListTile(
       onTap: onTap,
+      onLongPress: onLongPress,
+      selected: selectionMode && selected,
+      selectedTileColor: colors.primaryContainer.withValues(alpha: 0.35),
       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
-      leading: CircleAvatar(
-        backgroundColor: accentColor.withValues(alpha: 0.14),
-        foregroundColor: accentColor,
-        child: Icon(iconData, size: 20),
-      ),
+      leading: selectionMode
+          ? SizedBox(
+              width: 40,
+              height: 40,
+              child: Center(
+                child: Checkbox(
+                  value: selected,
+                  onChanged: selectionEnabled && onTap != null
+                      ? (_) => onTap!()
+                      : null,
+                ),
+              ),
+            )
+          : CircleAvatar(
+              backgroundColor: accentColor.withValues(alpha: 0.14),
+              foregroundColor: accentColor,
+              child: Icon(iconData, size: 20),
+            ),
       title: Text(
         title,
         maxLines: 1,

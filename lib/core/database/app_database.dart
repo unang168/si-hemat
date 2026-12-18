@@ -622,8 +622,9 @@ class AppDatabase extends _$AppDatabase {
   Future<void> softDeleteTransaction({
     required String id,
     required String deviceId,
+    DateTime? deletedAt,
   }) async {
-    final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final now = (deletedAt ?? DateTime.now()).toUtc().millisecondsSinceEpoch;
     await (update(transactions)..where((t) => t.id.equals(id))).write(
       TransactionsCompanion(
         isDeleted: const Value(true),
@@ -645,6 +646,233 @@ class AppDatabase extends _$AppDatabase {
         updatedByDeviceId: Value(deviceId),
       ),
     );
+  }
+
+  Future<Transaction?> getTransactionById(String id) {
+    return (select(transactions)..where((t) => t.id.equals(id)))
+        .getSingleOrNull();
+  }
+
+  Future<List<Transaction>> getTransactionsByIds(List<String> ids) async {
+    if (ids.isEmpty) return const [];
+    return (select(transactions)..where((t) => t.id.isIn(ids))).get();
+  }
+
+  Future<int> bulkSoftDeleteTransactions({
+    required List<String> ids,
+    required String deviceId,
+    DateTime? deletedAt,
+  }) async {
+    if (ids.isEmpty) return 0;
+    final now = (deletedAt ?? DateTime.now()).toUtc().millisecondsSinceEpoch;
+    return (update(transactions)
+          ..where((t) => t.id.isIn(ids) & t.isDeleted.equals(false)))
+        .write(
+      TransactionsCompanion(
+        isDeleted: const Value(true),
+        updatedAt: Value(now),
+        updatedByDeviceId: Value(deviceId),
+      ),
+    );
+  }
+
+  Future<int> bulkRestoreTransactions({
+    required List<String> ids,
+    required String deviceId,
+  }) async {
+    if (ids.isEmpty) return 0;
+    final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+    return (update(transactions)
+          ..where((t) => t.id.isIn(ids) & t.isDeleted.equals(true)))
+        .write(
+      TransactionsCompanion(
+        isDeleted: const Value(false),
+        updatedAt: Value(now),
+        updatedByDeviceId: Value(deviceId),
+      ),
+    );
+  }
+
+  /// Atomically moves selected active transactions to [newWallet], safely
+  /// recomputing sync visibility and skipping invalid self-transfers.
+  Future<({int updatedCount, int skippedSelfTransferCount})>
+      bulkUpdateTransactionWallet({
+    required List<String> ids,
+    required Wallet newWallet,
+    required String deviceId,
+  }) async {
+    if (ids.isEmpty) return (updatedCount: 0, skippedSelfTransferCount: 0);
+    final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+
+    var updatedCount = 0;
+    var skippedSelfTransferCount = 0;
+
+    await transaction(() async {
+      final rows = await (select(transactions)
+            ..where((t) => t.id.isIn(ids) & t.isDeleted.equals(false)))
+          .get();
+      if (rows.isEmpty) return;
+
+      final familyId = rows.first.familyId;
+      final familyWallets = await (select(wallets)
+            ..where((w) => w.familyId.equals(familyId)))
+          .get();
+      final walletMap = {for (final w in familyWallets) w.id: w};
+
+      for (final row in rows) {
+        if (row.type == TransactionType.transfer &&
+            row.toWalletId == newWallet.id) {
+          skippedSelfTransferCount++;
+          continue;
+        }
+        final toWallet =
+            row.toWalletId != null ? walletMap[row.toWalletId!] : null;
+        final nextVisibility =
+            (newWallet.visibility == VisibilityScope.personal ||
+                    toWallet?.visibility == VisibilityScope.personal)
+                ? VisibilityScope.personal
+                : VisibilityScope.shared;
+
+        await (update(transactions)..where((t) => t.id.equals(row.id))).write(
+          TransactionsCompanion(
+            walletId: Value(newWallet.id),
+            visibility: Value(nextVisibility),
+            updatedAt: Value(now),
+            updatedByDeviceId: Value(deviceId),
+          ),
+        );
+        updatedCount++;
+      }
+    });
+
+    return (
+      updatedCount: updatedCount,
+      skippedSelfTransferCount: skippedSelfTransferCount,
+    );
+  }
+
+  /// Atomically updates the calendar date of selected active transactions to
+  /// [targetDate] while preserving each transaction's local time of day.
+  Future<int> bulkUpdateTransactionDate({
+    required List<String> ids,
+    required DateTime targetDate,
+    required String deviceId,
+  }) async {
+    if (ids.isEmpty) return 0;
+    final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+    var updatedCount = 0;
+
+    await transaction(() async {
+      final rows = await (select(transactions)
+            ..where((t) => t.id.isIn(ids) & t.isDeleted.equals(false)))
+          .get();
+      for (final row in rows) {
+        final oldLocal =
+            DateTime.fromMillisecondsSinceEpoch(row.date, isUtc: true).toLocal();
+        final shifted = DateTime(
+          targetDate.year,
+          targetDate.month,
+          targetDate.day,
+          oldLocal.hour,
+          oldLocal.minute,
+          oldLocal.second,
+        );
+        await (update(transactions)..where((t) => t.id.equals(row.id))).write(
+          TransactionsCompanion(
+            date: Value(shifted.toUtc().millisecondsSinceEpoch),
+            updatedAt: Value(now),
+            updatedByDeviceId: Value(deviceId),
+          ),
+        );
+        updatedCount++;
+      }
+    });
+
+    return updatedCount;
+  }
+
+  /// Watches soft-deleted (archived) transactions ordered by most recently removed first.
+  Stream<List<TransactionWithDetails>> watchArchivedTransactions(
+    String familyId, {
+    String? visibilityFilter,
+    String? searchQuery,
+  }) {
+    return _watchTables(
+      {transactions, wallets, categories, members},
+      () => getArchivedTransactions(
+        familyId,
+        visibilityFilter: visibilityFilter,
+        searchQuery: searchQuery,
+      ),
+    );
+  }
+
+  Future<List<TransactionWithDetails>> getArchivedTransactions(
+    String familyId, {
+    String? visibilityFilter,
+    String? searchQuery,
+  }) async {
+    final query = select(transactions)
+      ..where((t) {
+        var expr = t.familyId.equals(familyId) & t.isDeleted.equals(true);
+        if (visibilityFilter != null && visibilityFilter != 'all') {
+          expr = expr & t.visibility.equals(visibilityFilter);
+        }
+        return expr;
+      })
+      ..orderBy([
+        (t) => OrderingTerm.desc(t.updatedAt),
+        (t) => OrderingTerm.desc(t.date),
+      ]);
+
+    final txList = await query.get();
+    final walletList = await (select(wallets)
+          ..where((w) => w.familyId.equals(familyId)))
+        .get();
+    final categoryList = await (select(categories)
+          ..where((c) => c.familyId.equals(familyId)))
+        .get();
+    final memberList = await (select(members)
+          ..where((m) => m.familyId.equals(familyId)))
+        .get();
+
+    final walletMap = {for (final w in walletList) w.id: w};
+    final categoryMap = {for (final c in categoryList) c.id: c};
+    final memberMap = {for (final m in memberList) m.id: m};
+
+    final needle = searchQuery?.trim().toLowerCase() ?? '';
+    final detailed = <TransactionWithDetails>[];
+
+    for (final tx in txList) {
+      final w = walletMap[tx.walletId];
+      final toW = tx.toWalletId != null ? walletMap[tx.toWalletId!] : null;
+      final c = tx.categoryId != null ? categoryMap[tx.categoryId!] : null;
+      final m = memberMap[tx.memberId];
+
+      if (needle.isNotEmpty) {
+        final haystack = [
+          tx.merchant ?? '',
+          tx.note ?? '',
+          c?.name ?? '',
+          w?.name ?? '',
+          toW?.name ?? '',
+          m?.name ?? '',
+        ].join(' ').toLowerCase();
+        if (!haystack.contains(needle)) continue;
+      }
+
+      detailed.add(
+        TransactionWithDetails(
+          transaction: tx,
+          wallet: w,
+          toWallet: toW,
+          category: c,
+          member: m,
+        ),
+      );
+    }
+
+    return detailed;
   }
 
   Stream<List<TransactionWithDetails>> watchTransactionsDetailed(

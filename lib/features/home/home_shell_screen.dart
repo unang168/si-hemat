@@ -151,6 +151,8 @@ class _HomeShellScreenState extends ConsumerState<HomeShellScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final txSelecting = ref.watch(transactionSelectionActiveProvider);
+    final hideFab = _selectedIndex == 1 && txSelecting;
     final pages = [
       DashboardTab(
         onSeeAllTransactions: () => setState(() => _selectedIndex = 1),
@@ -170,11 +172,13 @@ class _HomeShellScreenState extends ConsumerState<HomeShellScreen> {
         index: _selectedIndex,
         children: pages,
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _openQuickAddSheet,
-        icon: const Icon(Icons.add_rounded),
-        label: const Text('Catat'),
-      ),
+      floatingActionButton: hideFab
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: _openQuickAddSheet,
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('Catat'),
+            ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _selectedIndex,
         onDestinationSelected: (index) =>

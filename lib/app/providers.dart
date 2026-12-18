@@ -282,6 +282,51 @@ final autoLockSecondsProvider = NotifierProvider<AutoLockSecondsNotifier, int>(
   AutoLockSecondsNotifier.new,
 );
 
+/// Retention limit (in days) for restoring archived/deleted transactions.
+/// Default is 7 days; archived transactions older than this cannot be reactivated.
+class ArchiveRetentionDaysNotifier extends Notifier<int> {
+  @override
+  int build() {
+    _hydrate();
+    return TransactionService.defaultArchiveRetentionDays;
+  }
+
+  Future<void> _hydrate() async {
+    try {
+      final saved = await ref
+          .read(secureKeyStoreProvider)
+          .read(SecureStorageKeys.archiveRetentionDays);
+      final parsed = int.tryParse(saved ?? '');
+      if (parsed != null) {
+        final clamped = parsed.clamp(
+          TransactionService.minArchiveRetentionDays,
+          TransactionService.maxArchiveRetentionDays,
+        );
+        if (clamped != state) state = clamped;
+      }
+    } catch (_) {}
+  }
+
+  Future<void> setDays(int days) async {
+    final clamped = days.clamp(
+      TransactionService.minArchiveRetentionDays,
+      TransactionService.maxArchiveRetentionDays,
+    );
+    state = clamped;
+    try {
+      await ref.read(secureKeyStoreProvider).write(
+            SecureStorageKeys.archiveRetentionDays,
+            clamped.toString(),
+          );
+    } catch (_) {}
+  }
+}
+
+final archiveRetentionDaysProvider =
+    NotifierProvider<ArchiveRetentionDaysNotifier, int>(
+  ArchiveRetentionDaysNotifier.new,
+);
+
 class SuppressAutoLockNotifier extends Notifier<bool> {
   @override
   bool build() => false;
@@ -291,6 +336,18 @@ class SuppressAutoLockNotifier extends Notifier<bool> {
 
 final suppressAutoLockProvider = NotifierProvider<SuppressAutoLockNotifier, bool>(
   SuppressAutoLockNotifier.new,
+);
+
+class TransactionSelectionActiveNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void setActive(bool value) => state = value;
+}
+
+final transactionSelectionActiveProvider =
+    NotifierProvider<TransactionSelectionActiveNotifier, bool>(
+  TransactionSelectionActiveNotifier.new,
 );
 
 final activeFamilyProvider = StreamProvider<Family?>((ref) {
@@ -494,6 +551,32 @@ final filteredTransactionsProvider =
         categoryIdFilter: filter.categoryId,
         searchQuery: filter.searchQuery,
       );
+});
+
+final archivedTransactionsProvider =
+    StreamProvider<List<TransactionWithDetails>>((ref) {
+  final family = ref.watch(activeFamilyProvider).value;
+  final scope = ref.watch(scopeFilterProvider);
+  if (family == null) return Stream.value(const []);
+  return ref.watch(databaseProvider).watchArchivedTransactions(
+        family.id,
+        visibilityFilter: scope,
+      );
+});
+
+final restorableArchiveCountProvider = Provider<int>((ref) {
+  final archived = ref.watch(archivedTransactionsProvider).value ?? const [];
+  final retentionDays = ref.watch(archiveRetentionDaysProvider);
+  final now = DateTime.now();
+  return archived
+      .where(
+        (item) => !TransactionService.isArchiveExpired(
+          item.transaction,
+          retentionDays: retentionDays,
+          now: now,
+        ),
+      )
+      .length;
 });
 
 final selectedMonthSummaryProvider =

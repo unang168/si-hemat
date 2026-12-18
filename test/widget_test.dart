@@ -15,6 +15,8 @@ import 'package:si_hemat/features/budgets/bill_notification_service.dart';
 import 'package:si_hemat/features/google_drive/google_drive_models.dart';
 import 'package:si_hemat/features/google_drive/google_drive_settings_screen.dart';
 import 'package:si_hemat/features/settings/security_backup_screen.dart';
+import 'package:si_hemat/features/transactions/transaction_archive_screen.dart';
+import 'package:si_hemat/features/transactions/transactions_tab.dart';
 import 'package:si_hemat/main.dart';
 
 class _TestKeyStore implements SecureKeyStore {
@@ -360,5 +362,212 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('Jam Notifikasi (Custom)'), findsOneWidget);
     expect(find.text('06:45'), findsOneWidget);
+  });
+
+  testWidgets(
+      'v1.5.0: TransactionsTab multi-select mode shows Dompet, Tanggal, Hapus cleanly on 360dp screen',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final mockWallet = Wallet(
+      id: 'w-1',
+      familyId: 'fam-1',
+      ownerMemberId: 'm-1',
+      name: 'Kas Keluarga',
+      type: WalletType.cash,
+      visibility: VisibilityScope.shared,
+      initialBalance: 1000000,
+      icon: 'payments',
+      color: 0xFF0E7C66,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+      updatedByDeviceId: 'dev-1',
+      isDeleted: false,
+    );
+    final mockTx = Transaction(
+      id: 'tx-1',
+      familyId: 'fam-1',
+      memberId: 'm-1',
+      walletId: 'w-1',
+      toWalletId: null,
+      categoryId: null,
+      type: TransactionType.expense,
+      amount: 35000,
+      date: nowMs,
+      merchant: 'Kopi Susu',
+      note: null,
+      receiptPath: null,
+      receiptHash: null,
+      source: TransactionSource.manual,
+      visibility: VisibilityScope.shared,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+      updatedByDeviceId: 'dev-1',
+      isDeleted: false,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          secureKeyStoreProvider.overrideWithValue(_TestKeyStore()),
+          activeFamilyProvider.overrideWith((ref) => Stream.value(null)),
+          familyMembersProvider.overrideWith((ref) => Stream.value(const [])),
+          walletsWithBalanceProvider.overrideWith(
+            (ref) => Stream.value([
+              WalletWithBalance(wallet: mockWallet, balance: 965000),
+            ]),
+          ),
+          allWalletsWithBalanceProvider.overrideWith(
+            (ref) => Stream.value([
+              WalletWithBalance(wallet: mockWallet, balance: 965000),
+            ]),
+          ),
+          filteredTransactionsProvider.overrideWith(
+            (ref) => Stream.value([
+              TransactionWithDetails(transaction: mockTx, wallet: mockWallet),
+            ]),
+          ),
+          archivedTransactionsProvider.overrideWith(
+            (ref) => Stream.value(const []),
+          ),
+          selectedMonthSummaryProvider.overrideWith(
+            (ref) => Stream.value(
+              const MonthlyCashflowSummary(
+                totalIncome: 0,
+                totalExpense: 35000,
+                transactionCount: 1,
+              ),
+            ),
+          ),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.dark(),
+          home: const TransactionsTab(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Kopi Susu'), findsOneWidget);
+
+    // Tap multi-select button in AppBar
+    await tester.tap(find.byTooltip('Pilih Banyak (Edit / Hapus Massal)'));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('0 dipilih'), findsOneWidget);
+    expect(find.text('Dompet'), findsOneWidget);
+    expect(find.text('Tanggal'), findsOneWidget);
+    expect(find.text('Hapus'), findsOneWidget);
+
+    // Tap item to select it
+    await tester.tap(find.text('Kopi Susu'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 dipilih'), findsOneWidget);
+  });
+
+  testWidgets(
+      'v1.5.0: TransactionArchiveScreen shows restorable Aktifkan vs expired Terkunci cleanly on 360dp screen',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final now = DateTime.now();
+    final recentDeletedMs =
+        now.subtract(const Duration(days: 2)).toUtc().millisecondsSinceEpoch;
+    final expiredDeletedMs =
+        now.subtract(const Duration(days: 10)).toUtc().millisecondsSinceEpoch;
+
+    final mockWallet = Wallet(
+      id: 'w-1',
+      familyId: 'fam-1',
+      ownerMemberId: 'm-1',
+      name: 'Kas Keluarga',
+      type: WalletType.cash,
+      visibility: VisibilityScope.shared,
+      initialBalance: 1000000,
+      icon: 'payments',
+      color: 0xFF0E7C66,
+      createdAt: expiredDeletedMs,
+      updatedAt: expiredDeletedMs,
+      updatedByDeviceId: 'dev-1',
+      isDeleted: false,
+    );
+
+    final recentTx = Transaction(
+      id: 'tx-recent',
+      familyId: 'fam-1',
+      memberId: 'm-1',
+      walletId: 'w-1',
+      toWalletId: null,
+      categoryId: null,
+      type: TransactionType.expense,
+      amount: 45000,
+      date: recentDeletedMs,
+      merchant: 'Makan Siang',
+      note: null,
+      receiptPath: null,
+      receiptHash: null,
+      source: TransactionSource.manual,
+      visibility: VisibilityScope.shared,
+      createdAt: recentDeletedMs,
+      updatedAt: recentDeletedMs,
+      updatedByDeviceId: 'dev-1',
+      isDeleted: true,
+    );
+
+    final expiredTx = Transaction(
+      id: 'tx-expired',
+      familyId: 'fam-1',
+      memberId: 'm-1',
+      walletId: 'w-1',
+      toWalletId: null,
+      categoryId: null,
+      type: TransactionType.expense,
+      amount: 90000,
+      date: expiredDeletedMs,
+      merchant: 'Belanja Lama',
+      note: null,
+      receiptPath: null,
+      receiptHash: null,
+      source: TransactionSource.manual,
+      visibility: VisibilityScope.shared,
+      createdAt: expiredDeletedMs,
+      updatedAt: expiredDeletedMs,
+      updatedByDeviceId: 'dev-1',
+      isDeleted: true,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          secureKeyStoreProvider.overrideWithValue(_TestKeyStore()),
+          archivedTransactionsProvider.overrideWith(
+            (ref) => Stream.value([
+              TransactionWithDetails(transaction: recentTx, wallet: mockWallet),
+              TransactionWithDetails(transaction: expiredTx, wallet: mockWallet),
+            ]),
+          ),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.dark(),
+          home: const TransactionArchiveScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('Panel Arsip Transaksi'), findsOneWidget);
+    expect(find.text('Makan Siang'), findsOneWidget);
+    expect(find.text('Belanja Lama'), findsOneWidget);
+    expect(find.text('Aktifkan'), findsOneWidget);
+    expect(find.text('Terkunci'), findsOneWidget);
   });
 }
