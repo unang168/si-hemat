@@ -281,8 +281,9 @@ class WifiLanSyncService implements SyncTransport {
         );
 
         // 2. Export our own delta for client BEFORE merging client's incoming rows
-        // Apply a 60s clock-skew overlap window (safe because LWW merge is 100% idempotent).
-        final safeSinceTs = clientSinceTs > 60000 ? clientSinceTs - 60000 : 0;
+        // Apply a 5-minute clock-skew overlap window (safe because LWW merge is 100% idempotent).
+        final safeSinceTs =
+            clientSinceTs > 300000 ? clientSinceTs - 300000 : 0;
         final serverExport = await _engine.exportSharedDelta(
           familyId: _activeFamilyId!,
           sinceTimestamp: safeSinceTs,
@@ -386,12 +387,15 @@ class WifiLanSyncService implements SyncTransport {
   }
 
   @override
-  Future<SyncRunResult> syncWithPeer(SyncPeerInfo peer) async {
+  Future<SyncRunResult> syncWithPeer(
+    SyncPeerInfo peer, {
+    bool fullSync = false,
+  }) async {
     await _loadIdentity();
 
     final knownPeer = await db.getSyncPeer(peer.deviceId);
-    final sinceTs = knownPeer?.lastSyncedAt ?? 0;
-    final safeSinceTs = sinceTs > 60000 ? sinceTs - 60000 : 0;
+    final sinceTs = fullSync ? 0 : (knownPeer?.lastSyncedAt ?? 0);
+    final safeSinceTs = sinceTs > 300000 ? sinceTs - 300000 : 0;
 
     final localExport = await _engine.exportSharedDelta(
       familyId: _activeFamilyId!,

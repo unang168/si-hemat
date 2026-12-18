@@ -37,5 +37,8 @@ abstract class SyncTransport {
   Stream<List<SyncPeerInfo>> get discoveredPeers;
   Future<int> startHostAndDiscovery();
   Future<void> stopAll();
-  Future<SyncRunResult> syncWithPeer(SyncPeerInfo peer);
+  Future<SyncRunResult> syncWithPeer(
+    SyncPeerInfo peer, {
+    bool fullSync = false,
+  });
 }

@@ -69,15 +69,16 @@ class _WifiSyncScreenState extends ConsumerState<WifiSyncScreen> {
     super.dispose();
   }
 
-  Future<void> _runSync(SyncPeerInfo peer) async {
+  Future<void> _runSync(SyncPeerInfo peer, {bool fullSync = false}) async {
     if (_syncing) return;
     setState(() {
       _syncing = true;
       _error = null;
     });
     try {
-      final res =
-          await ref.read(wifiLanSyncServiceProvider).syncWithPeer(peer);
+      final res = await ref
+          .read(wifiLanSyncServiceProvider)
+          .syncWithPeer(peer, fullSync: fullSync);
       final fam = ref.read(activeFamilyProvider).value;
       if (fam != null) {
         await ref
@@ -85,9 +86,10 @@ class _WifiSyncScreenState extends ConsumerState<WifiSyncScreen> {
             .rescheduleAllForFamily(fam.id);
       }
       if (!mounted) return;
+      final modeLabel = fullSync ? 'Sync Penuh' : 'Sync';
       setState(() {
         _lastResultBanner =
-            'Sync selesai dengan ${res.peerName}! Kirim ${res.sentRecords} data, terima ${res.receivedApplied} pembaruan.';
+            '$modeLabel selesai dengan ${res.peerName}! Kirim ${res.sentRecords} data, terima ${res.receivedApplied} pembaruan.';
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(_lastResultBanner!)),
@@ -101,7 +103,7 @@ class _WifiSyncScreenState extends ConsumerState<WifiSyncScreen> {
   }
 
   Future<void> _openManualConnectDialog() async {
-    final result = await showDialog<({String host, int port})>(
+    final result = await showDialog<({String host, int port, bool fullSync})>(
       context: context,
       builder: (_) => const _ManualSyncDialog(),
     );
@@ -117,7 +119,7 @@ class _WifiSyncScreenState extends ConsumerState<WifiSyncScreen> {
         host: result.host,
         port: result.port,
       );
-      final res = await service.syncWithPeer(peer);
+      final res = await service.syncWithPeer(peer, fullSync: result.fullSync);
       final fam = ref.read(activeFamilyProvider).value;
       if (fam != null) {
         await ref
@@ -125,9 +127,10 @@ class _WifiSyncScreenState extends ConsumerState<WifiSyncScreen> {
             .rescheduleAllForFamily(fam.id);
       }
       if (!mounted) return;
+      final modeLabel = result.fullSync ? 'Sync Penuh manual' : 'Sync manual';
       setState(() {
         _lastResultBanner =
-            'Sync manual berhasil dengan ${res.peerName}! Kirim ${res.sentRecords}, terima ${res.receivedApplied} pembaruan.';
+            '$modeLabel berhasil dengan ${res.peerName}! Kirim ${res.sentRecords}, terima ${res.receivedApplied} pembaruan.';
       });
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
@@ -186,7 +189,7 @@ class _WifiSyncScreenState extends ConsumerState<WifiSyncScreen> {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'Buka halaman ini di kedua HP pada Wi-Fi rumah atau hotspot yang sama. Hanya data Keluarga (Shared) yang disinkronkan; Dompet & transaksi Pribadi tetap privat di HP masing-masing.',
+                    'Buka halaman ini di kedua HP pada Wi-Fi rumah atau hotspot yang sama. Data Keluarga (Shared) termasuk transfer masuk/keluar antara Dompet Pribadi ↔ Dompet Keluarga otomatis disinkronkan tanpa membocorkan detail Dompet Pribadi.',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: colors.onSurfaceVariant,
                     ),
@@ -318,31 +321,82 @@ class _WifiSyncScreenState extends ConsumerState<WifiSyncScreen> {
               (peer) => Padding(
                 padding: const EdgeInsets.only(bottom: 10),
                 child: Card(
-                  child: ListTile(
-                    leading: CircleAvatar(
-                      backgroundColor: colors.primaryContainer,
-                      foregroundColor: colors.onPrimaryContainer,
-                      child: const Icon(Icons.smartphone_rounded),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
                     ),
-                    title: Text(
-                      peer.name,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                    subtitle: Text('${peer.host}:${peer.port}'),
-                    trailing: FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(96, 40),
-                        padding: const EdgeInsets.symmetric(horizontal: 14),
-                      ),
-                      onPressed: _syncing ? null : () => _runSync(peer),
-                      icon: _syncing
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.sync_rounded, size: 18),
-                      label: const Text('Sync'),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            CircleAvatar(
+                              backgroundColor: colors.primaryContainer,
+                              foregroundColor: colors.onPrimaryContainer,
+                              child: const Icon(Icons.smartphone_rounded),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    peer.name,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  Text(
+                                    '${peer.host}:${peer.port}',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: colors.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: FilledButton.icon(
+                                style: FilledButton.styleFrom(
+                                  minimumSize: const Size(0, 42),
+                                ),
+                                onPressed:
+                                    _syncing ? null : () => _runSync(peer),
+                                icon: _syncing
+                                    ? const SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(Icons.sync_rounded, size: 18),
+                                label: const Text('Sync Cepat'),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                minimumSize: const Size(0, 42),
+                              ),
+                              onPressed: _syncing
+                                  ? null
+                                  : () => _runSync(peer, fullSync: true),
+                              icon: const Icon(
+                                Icons.cloud_sync_outlined,
+                                size: 18,
+                              ),
+                              label: const Text('Sync Penuh'),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -414,6 +468,7 @@ class _ManualSyncDialog extends StatefulWidget {
 class _ManualSyncDialogState extends State<_ManualSyncDialog> {
   final _ipCtrl = TextEditingController();
   final _portCtrl = TextEditingController();
+  bool _fullSync = false;
   String? _validationError;
 
   @override
@@ -432,7 +487,7 @@ class _ManualSyncDialogState extends State<_ManualSyncDialog> {
       });
       return;
     }
-    Navigator.pop(context, (host: host, port: port));
+    Navigator.pop(context, (host: host, port: port, fullSync: _fullSync));
   }
 
   @override
@@ -465,6 +520,17 @@ class _ManualSyncDialogState extends State<_ManualSyncDialog> {
                 hintText: 'Contoh: 54321',
               ),
               onSubmitted: (_) => _submit(),
+            ),
+            const SizedBox(height: 8),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              value: _fullSync,
+              onChanged: (v) => setState(() => _fullSync = v ?? false),
+              title: const Text(
+                'Sync Penuh (kirim ulang semua data keluarga)',
+                style: TextStyle(fontSize: 13),
+              ),
+              controlAffinity: ListTileControlAffinity.leading,
             ),
             if (_validationError != null) ...[
               const SizedBox(height: 8),

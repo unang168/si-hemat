@@ -23,14 +23,19 @@ class SyncPayloadSummary {
 }
 
 /// Offline-first Delta Export & Conflict-Free Last-Write-Wins (LWW) Merge Engine.
-/// Strictly exports ONLY `visibility = shared` wallets, transactions, budgets, and bills;
-/// personal data never leaves the owner's device.
+/// Strictly exports ONLY `visibility = shared` wallets, budgets, bills, and shared
+/// transactions — plus privacy-preserving projections of cross-visibility transfers
+/// (`Personal -> Shared` as shared inflow, `Shared -> Personal` as shared outflow)
+/// so family shared wallet balances stay 100% accurate across devices without ever
+/// exposing any personal wallet or personal-only transaction.
 class SyncEngine {
   SyncEngine(this.db);
 
   final AppDatabase db;
 
-  /// Exports all shared records for [familyId] with `updatedAt > sinceTimestamp`.
+  /// Exports all shared records for [familyId] with `updatedAt > sinceTimestamp`,
+  /// plus projected cross-visibility transfers that move money into or out of
+  /// shared wallets.
   Future<SyncPayloadSummary> exportSharedDelta({
     required String familyId,
     required int sinceTimestamp,
@@ -40,30 +45,34 @@ class SyncEngine {
           ..limit(1))
         .getSingleOrNull();
 
-    final members = await (db.select(db.members)
-          ..where(
-            (m) =>
-                m.familyId.equals(familyId) &
-                m.updatedAt.isBiggerThanValue(sinceTimestamp),
-          ))
+    final allMembers = await (db.select(db.members)
+          ..where((m) => m.familyId.equals(familyId)))
+        .get();
+    final allCategories = await (db.select(db.categories)
+          ..where((c) => c.familyId.equals(familyId)))
+        .get();
+    final allWallets = await (db.select(db.wallets)
+          ..where((w) => w.familyId.equals(familyId)))
         .get();
 
-    final categories = await (db.select(db.categories)
-          ..where(
-            (c) =>
-                c.familyId.equals(familyId) &
-                c.updatedAt.isBiggerThanValue(sinceTimestamp),
-          ))
-        .get();
+    final memberById = {for (final m in allMembers) m.id: m};
+    final categoryById = {for (final c in allCategories) c.id: c};
+    final walletById = {for (final w in allWallets) w.id: w};
 
-    final wallets = await (db.select(db.wallets)
-          ..where(
-            (w) =>
-                w.familyId.equals(familyId) &
-                w.visibility.equals(VisibilityScope.shared) &
-                w.updatedAt.isBiggerThanValue(sinceTimestamp),
-          ))
-        .get();
+    final exportMembers = <String, Member>{
+      for (final m in allMembers)
+        if (m.updatedAt > sinceTimestamp) m.id: m,
+    };
+    final exportCategories = <String, Category>{
+      for (final c in allCategories)
+        if (c.updatedAt > sinceTimestamp) c.id: c,
+    };
+    final exportWallets = <String, Wallet>{
+      for (final w in allWallets)
+        if (w.visibility == VisibilityScope.shared &&
+            w.updatedAt > sinceTimestamp)
+          w.id: w,
+    };
 
     final budgets = await (db.select(db.budgets)
           ..where(
@@ -83,7 +92,7 @@ class SyncEngine {
           ))
         .get();
 
-    final transactions = await (db.select(db.transactions)
+    final sharedTransactions = await (db.select(db.transactions)
           ..where(
             (t) =>
                 t.familyId.equals(familyId) &
@@ -92,6 +101,172 @@ class SyncEngine {
           ))
         .get();
 
+    // Always inspect personal-marked transfers for cross-visibility projections
+    // (Personal <-> Shared). Including them regardless of sinceTimestamp ensures
+    // peers that previously synced on older app versions automatically self-heal
+    // missing shared inflows/outflows on their very next normal Sync (100% idempotent
+    // under LWW merge). Pure Personal -> Personal transfers are strictly skipped.
+    final personalTransfers = await (db.select(db.transactions)
+          ..where(
+            (t) =>
+                t.familyId.equals(familyId) &
+                t.type.equals(TransactionType.transfer) &
+                t.visibility.equals(VisibilityScope.personal),
+          ))
+        .get();
+
+    final exportedTransactions = <Map<String, dynamic>>[];
+    final exportedTxIds = <String>{};
+
+    for (final t in sharedTransactions) {
+      final srcWallet = walletById[t.walletId];
+      final dstWallet =
+          t.toWalletId != null ? walletById[t.toWalletId!] : null;
+      // Never leak a transaction referencing a personal wallet.
+      if (srcWallet?.visibility == VisibilityScope.personal) continue;
+      if (dstWallet?.visibility == VisibilityScope.personal) continue;
+
+      exportedTransactions.add(_encodeTransaction(t));
+      exportedTxIds.add(t.id);
+    }
+
+    for (final t in personalTransfers) {
+      if (exportedTxIds.contains(t.id)) continue;
+      final srcWallet = walletById[t.walletId];
+      final dstWallet =
+          t.toWalletId != null ? walletById[t.toWalletId!] : null;
+      if (srcWallet == null || dstWallet == null) continue;
+
+      final srcIsPersonal = srcWallet.visibility == VisibilityScope.personal;
+      final dstIsPersonal = dstWallet.visibility == VisibilityScope.personal;
+      if (srcIsPersonal == dstIsPersonal) {
+        // Pure Personal -> Personal (must stay 100% private) or malformed Shared -> Shared.
+        continue;
+      }
+
+      final memberName = memberById[t.memberId]?.name ?? 'Anggota';
+
+      if (srcIsPersonal && !dstIsPersonal) {
+        // Personal -> Shared: project as a shared income into the shared target wallet
+        // without leaking the sender's personal wallet ID or name.
+        final defaultIncCat = '${familyId}_inc_other';
+        final catId = categoryById.containsKey(defaultIncCat)
+            ? defaultIncCat
+            : allCategories
+                .where((c) => c.type == CategoryType.income && !c.isDeleted)
+                .firstOrNull
+                ?.id;
+        exportedTransactions.add({
+          'id': t.id,
+          'family_id': t.familyId,
+          'member_id': t.memberId,
+          'wallet_id': dstWallet.id,
+          'to_wallet_id': null,
+          'category_id': catId,
+          'type': TransactionType.income,
+          'amount': t.amount,
+          'date': t.date,
+          'merchant': _cleanCrossMerchant(
+            original: t.merchant,
+            personalWalletName: srcWallet.name,
+            fallback: 'Transfer Masuk dari $memberName',
+          ),
+          'note': _buildCrossNote(
+            originalNote: t.note,
+            personalWalletName: srcWallet.name,
+            suffix: 'Transfer masuk dari dompet pribadi $memberName',
+          ),
+          'receipt_hash': t.receiptHash,
+          'source': TransactionSource.syncCrossIn,
+          'visibility': VisibilityScope.shared,
+          'created_at': t.createdAt,
+          'updated_at': t.updatedAt,
+          'updated_by_device_id': t.updatedByDeviceId,
+          'is_deleted': t.isDeleted,
+        });
+        exportedTxIds.add(t.id);
+      } else if (!srcIsPersonal && dstIsPersonal) {
+        // Shared -> Personal: project as a shared expense out of the shared source wallet
+        // without leaking the owner's personal wallet ID or name.
+        final defaultExpCat = '${familyId}_exp_other';
+        final catId = categoryById.containsKey(defaultExpCat)
+            ? defaultExpCat
+            : allCategories
+                .where((c) => c.type == CategoryType.expense && !c.isDeleted)
+                .firstOrNull
+                ?.id;
+        exportedTransactions.add({
+          'id': t.id,
+          'family_id': t.familyId,
+          'member_id': t.memberId,
+          'wallet_id': srcWallet.id,
+          'to_wallet_id': null,
+          'category_id': catId,
+          'type': TransactionType.expense,
+          'amount': t.amount,
+          'date': t.date,
+          'merchant': _cleanCrossMerchant(
+            original: t.merchant,
+            personalWalletName: dstWallet.name,
+            fallback: 'Transfer Keluar ke $memberName',
+          ),
+          'note': _buildCrossNote(
+            originalNote: t.note,
+            personalWalletName: dstWallet.name,
+            suffix: 'Transfer keluar ke dompet pribadi $memberName',
+          ),
+          'receipt_hash': t.receiptHash,
+          'source': TransactionSource.syncCrossOut,
+          'visibility': VisibilityScope.shared,
+          'created_at': t.createdAt,
+          'updated_at': t.updatedAt,
+          'updated_by_device_id': t.updatedByDeviceId,
+          'is_deleted': t.isDeleted,
+        });
+        exportedTxIds.add(t.id);
+      }
+    }
+
+    // Ensure referential completeness for any member/shared-wallet/category referenced
+    // by exported transactions, budgets, or bills (prevents FK gaps on delta sync).
+    void ensureMember(String? id) {
+      if (id == null || exportMembers.containsKey(id)) return;
+      final m = memberById[id];
+      if (m != null) exportMembers[id] = m;
+    }
+
+    void ensureSharedWallet(String? id) {
+      if (id == null || exportWallets.containsKey(id)) return;
+      final w = walletById[id];
+      if (w != null && w.visibility == VisibilityScope.shared) {
+        exportWallets[id] = w;
+      }
+    }
+
+    void ensureCategory(String? id) {
+      if (id == null || exportCategories.containsKey(id)) return;
+      final c = categoryById[id];
+      if (c != null) exportCategories[id] = c;
+    }
+
+    for (final txMap in exportedTransactions) {
+      ensureMember(txMap['member_id'] as String?);
+      ensureSharedWallet(txMap['wallet_id'] as String?);
+      ensureSharedWallet(txMap['to_wallet_id'] as String?);
+      ensureCategory(txMap['category_id'] as String?);
+    }
+    for (final b in budgets) {
+      ensureCategory(b.categoryId);
+    }
+    for (final bill in bills) {
+      ensureCategory(bill.categoryId);
+      ensureSharedWallet(bill.walletId);
+    }
+
+    final members = exportMembers.values.toList();
+    final categories = exportCategories.values.toList();
+    final wallets = exportWallets.values.toList();
+
     final includeFamily = family != null && family.updatedAt > sinceTimestamp;
     final totalCount = (includeFamily ? 1 : 0) +
         members.length +
@@ -99,7 +274,7 @@ class SyncEngine {
         wallets.length +
         budgets.length +
         bills.length +
-        transactions.length;
+        exportedTransactions.length;
 
     final payload = <String, dynamic>{
       'v': SyncConstants.protocolVersion,
@@ -111,7 +286,7 @@ class SyncEngine {
       'wallets': wallets.map(_encodeWallet).toList(),
       'budgets': budgets.map(_encodeBudget).toList(),
       'recurring_bills': bills.map(_encodeBill).toList(),
-      'transactions': transactions.map(_encodeTransaction).toList(),
+      'transactions': exportedTransactions,
     };
 
     return SyncPayloadSummary(payload: payload, recordCount: totalCount);
@@ -373,14 +548,63 @@ class SyncEngine {
         }
       }
 
-      // 7. Shared Transactions
+      // 7. Shared Transactions (including projected cross-visibility entries)
+      final knownMemberIds = (await (db.select(db.members)
+                ..where((m) => m.familyId.equals(expectedFamilyId)))
+              .get())
+          .map((m) => m.id)
+          .toSet();
+      final knownWalletIds = (await (db.select(db.wallets)
+                ..where((w) => w.familyId.equals(expectedFamilyId)))
+              .get())
+          .map((w) => w.id)
+          .toSet();
+      final knownCategoryIds = (await (db.select(db.categories)
+                ..where((c) => c.familyId.equals(expectedFamilyId)))
+              .get())
+          .map((c) => c.id)
+          .toSet();
+
       for (final raw in _listOfMaps(payload['transactions'])) {
         if (raw['visibility'] != VisibilityScope.shared) continue;
         final id = raw['id'] as String;
+        final walletId = raw['wallet_id'] as String;
+        final toWalletId = raw['to_wallet_id'] as String?;
+        final memberId = raw['member_id'] as String;
+
+        // Protect SQLite FK integrity: skip any transaction whose referenced
+        // member or wallet is unknown locally.
+        if (!knownWalletIds.contains(walletId) ||
+            (toWalletId != null && !knownWalletIds.contains(toWalletId)) ||
+            !knownMemberIds.contains(memberId)) {
+          skipped++;
+          continue;
+        }
+
         final local = await (db.select(db.transactions)
               ..where((t) => t.id.equals(id))
               ..limit(1))
             .getSingleOrNull();
+
+        // Owner protection: never let a peer's reflected cross-visibility projection
+        // overwrite the originating owner's 2-wallet personal<->shared transfer.
+        if (local != null &&
+            local.type == TransactionType.transfer &&
+            local.visibility == VisibilityScope.personal) {
+          skipped++;
+          continue;
+        }
+
+        final rawCatId = raw['category_id'] as String?;
+        String? resolvedCatId = rawCatId;
+        if (resolvedCatId != null && !knownCategoryIds.contains(resolvedCatId)) {
+          final fallbackId = raw['type'] == TransactionType.income
+              ? '${expectedFamilyId}_inc_other'
+              : '${expectedFamilyId}_exp_other';
+          resolvedCatId =
+              knownCategoryIds.contains(fallbackId) ? fallbackId : null;
+        }
+
         if (local == null ||
             _incomingWins(
               incomingTs: raw['updated_at'] as int,
@@ -392,10 +616,10 @@ class SyncEngine {
                 TransactionsCompanion.insert(
                   id: id,
                   familyId: raw['family_id'] as String,
-                  memberId: raw['member_id'] as String,
-                  walletId: raw['wallet_id'] as String,
-                  toWalletId: Value(raw['to_wallet_id'] as String?),
-                  categoryId: Value(raw['category_id'] as String?),
+                  memberId: memberId,
+                  walletId: walletId,
+                  toWalletId: Value(toWalletId),
+                  categoryId: Value(resolvedCatId),
                   type: raw['type'] as String,
                   amount: raw['amount'] as int,
                   date: raw['date'] as int,
@@ -448,6 +672,41 @@ class SyncEngine {
   List<Map<String, dynamic>> _listOfMaps(dynamic raw) {
     if (raw is! List) return const [];
     return raw.whereType<Map<String, dynamic>>().toList();
+  }
+
+  String _cleanCrossMerchant({
+    required String? original,
+    required String personalWalletName,
+    required String fallback,
+  }) {
+    final trimmed = original?.trim() ?? '';
+    if (trimmed.isEmpty) return fallback;
+    if (_mentionsPersonalWallet(trimmed, personalWalletName)) {
+      return fallback;
+    }
+    return trimmed;
+  }
+
+  String _buildCrossNote({
+    required String? originalNote,
+    required String personalWalletName,
+    required String suffix,
+  }) {
+    final trimmed = originalNote?.trim() ?? '';
+    if (trimmed.isEmpty ||
+        _mentionsPersonalWallet(trimmed, personalWalletName)) {
+      return suffix;
+    }
+    if (trimmed.toLowerCase().contains(suffix.toLowerCase())) {
+      return trimmed;
+    }
+    return '$trimmed • $suffix';
+  }
+
+  bool _mentionsPersonalWallet(String text, String personalWalletName) {
+    final needle = personalWalletName.trim().toLowerCase();
+    if (needle.length < 3) return false;
+    return text.toLowerCase().contains(needle);
   }
 
   Map<String, dynamic> _encodeFamily(Family f) => {

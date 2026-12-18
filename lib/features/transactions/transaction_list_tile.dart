@@ -64,12 +64,20 @@ class TransactionListTile extends StatelessWidget {
           CurrencyFormatter.formatSignedIdr(-tx.amount, hide: hideBalance);
     }
 
+    final isCrossVisibilityTransfer = isTransfer &&
+        item.wallet != null &&
+        item.toWallet != null &&
+        item.wallet!.visibility != item.toWallet!.visibility;
+
     final subtitleParts = <String>[
       if (!isTransfer && tx.merchant != null && item.category != null)
         item.category!.name,
       if (!isTransfer && item.wallet != null) item.wallet!.name,
       if (item.member != null) item.member!.name,
-      if (tx.visibility == VisibilityScope.personal) 'Pribadi',
+      if (isCrossVisibilityTransfer)
+        'Sync ke Keluarga'
+      else if (tx.visibility == VisibilityScope.personal)
+        'Pribadi',
       if (tx.note != null && tx.note!.isNotEmpty) tx.note!,
     ];
 

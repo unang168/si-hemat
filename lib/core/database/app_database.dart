@@ -504,17 +504,63 @@ class AppDatabase extends _$AppDatabase {
     required String deviceId,
   }) async {
     final now = DateTime.now().toUtc().millisecondsSinceEpoch;
-    await (update(wallets)..where((w) => w.id.equals(id))).write(
-      WalletsCompanion(
-        name: Value(name.trim()),
-        type: Value(type),
-        visibility: Value(visibility),
-        initialBalance: Value(initialBalance),
-        color: Value(color),
-        updatedAt: Value(now),
-        updatedByDeviceId: Value(deviceId),
-      ),
-    );
+    await transaction(() async {
+      final existing = await (select(wallets)
+            ..where((w) => w.id.equals(id))
+            ..limit(1))
+          .getSingleOrNull();
+
+      await (update(wallets)..where((w) => w.id.equals(id))).write(
+        WalletsCompanion(
+          name: Value(name.trim()),
+          type: Value(type),
+          visibility: Value(visibility),
+          initialBalance: Value(initialBalance),
+          color: Value(color),
+          updatedAt: Value(now),
+          updatedByDeviceId: Value(deviceId),
+        ),
+      );
+
+      // If wallet visibility changed (Personal <-> Shared), cascade transaction
+      // visibility safely so shared sync and scope filters stay 100% consistent.
+      if (existing != null && existing.visibility != visibility) {
+        final familyWallets = await (select(wallets)
+              ..where((w) => w.familyId.equals(existing.familyId)))
+            .get();
+        final visMap = {
+          for (final w in familyWallets)
+            w.id: w.id == id ? visibility : w.visibility,
+        };
+        final touchedTxs = await (select(transactions)
+              ..where(
+                (t) =>
+                    t.familyId.equals(existing.familyId) &
+                    (t.walletId.equals(id) | t.toWalletId.equals(id)),
+              ))
+            .get();
+
+        for (final tx in touchedTxs) {
+          final srcVis = visMap[tx.walletId] ?? visibility;
+          final dstVis =
+              tx.toWalletId != null ? visMap[tx.toWalletId!] : null;
+          final nextVis = (srcVis == VisibilityScope.personal ||
+                  dstVis == VisibilityScope.personal)
+              ? VisibilityScope.personal
+              : VisibilityScope.shared;
+          if (nextVis != tx.visibility) {
+            await (update(transactions)..where((t) => t.id.equals(tx.id)))
+                .write(
+              TransactionsCompanion(
+                visibility: Value(nextVis),
+                updatedAt: Value(now),
+                updatedByDeviceId: Value(deviceId),
+              ),
+            );
+          }
+        }
+      }
+    });
   }
 
   Future<void> softDeleteWallet({
@@ -812,10 +858,13 @@ class AppDatabase extends _$AppDatabase {
     String? visibilityFilter,
     String? searchQuery,
   }) async {
+    final filterSharedWithCross = visibilityFilter == VisibilityScope.shared;
     final query = select(transactions)
       ..where((t) {
         var expr = t.familyId.equals(familyId) & t.isDeleted.equals(true);
-        if (visibilityFilter != null && visibilityFilter != 'all') {
+        if (visibilityFilter != null &&
+            visibilityFilter != 'all' &&
+            !filterSharedWithCross) {
           expr = expr & t.visibility.equals(visibilityFilter);
         }
         return expr;
@@ -846,6 +895,14 @@ class AppDatabase extends _$AppDatabase {
     for (final tx in txList) {
       final w = walletMap[tx.walletId];
       final toW = tx.toWalletId != null ? walletMap[tx.toWalletId!] : null;
+      if (filterSharedWithCross) {
+        final touchesSharedTransfer = tx.type == TransactionType.transfer &&
+            (w?.visibility == VisibilityScope.shared ||
+                toW?.visibility == VisibilityScope.shared);
+        if (tx.visibility != VisibilityScope.shared && !touchesSharedTransfer) {
+          continue;
+        }
+      }
       final c = tx.categoryId != null ? categoryMap[tx.categoryId!] : null;
       final m = memberMap[tx.memberId];
 
@@ -913,10 +970,13 @@ class AppDatabase extends _$AppDatabase {
     String? searchQuery,
     int? limit,
   }) async {
+    final filterSharedWithCross = visibilityFilter == VisibilityScope.shared;
     final query = select(transactions)
       ..where((t) {
         var expr = t.familyId.equals(familyId) & t.isDeleted.equals(false);
-        if (visibilityFilter != null && visibilityFilter != 'all') {
+        if (visibilityFilter != null &&
+            visibilityFilter != 'all' &&
+            !filterSharedWithCross) {
           expr = expr & t.visibility.equals(visibilityFilter);
         }
         if (typeFilter != null && typeFilter != 'all') {
@@ -971,6 +1031,14 @@ class AppDatabase extends _$AppDatabase {
     for (final tx in txList) {
       final w = walletMap[tx.walletId];
       final toW = tx.toWalletId != null ? walletMap[tx.toWalletId!] : null;
+      if (filterSharedWithCross) {
+        final touchesSharedTransfer = tx.type == TransactionType.transfer &&
+            (w?.visibility == VisibilityScope.shared ||
+                toW?.visibility == VisibilityScope.shared);
+        if (tx.visibility != VisibilityScope.shared && !touchesSharedTransfer) {
+          continue;
+        }
+      }
       final c = tx.categoryId != null ? categoryMap[tx.categoryId!] : null;
       final m = memberMap[tx.memberId];
 

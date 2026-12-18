@@ -50,6 +50,8 @@ class TransactionSource {
   static const String aiReceipt = 'ai_receipt';
   static const String aiStatement = 'ai_statement';
   static const String recurring = 'recurring';
+  static const String syncCrossIn = 'sync_cross_in';
+  static const String syncCrossOut = 'sync_cross_out';
 }
 
 class SyncConstants {

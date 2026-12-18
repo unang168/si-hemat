@@ -920,7 +920,7 @@ class _SecurityBackupScreenState extends ConsumerState<SecurityBackupScreen> {
           const SizedBox(height: 16),
           Center(
             child: Text(
-              'Si-Hemat v1.5.0 • Offline-First Family Finance + AI & Google Drive MCP',
+              'Si-Hemat v1.5.1 • Offline-First Family Finance + AI & Google Drive MCP',
               style: theme.textTheme.labelSmall?.copyWith(
                 color: colors.onSurfaceVariant,
               ),
