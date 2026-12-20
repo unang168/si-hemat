@@ -1,15 +1,34 @@
 import 'package:drift/drift.dart';
 import 'package:si_hemat/core/constants/sync_constants.dart';
 import 'package:si_hemat/core/database/app_database.dart';
+import 'package:si_hemat/features/budgets/budget_bill_service.dart';
+import 'package:si_hemat/features/family_sync/sync_transport.dart';
 
 class SyncMergeStats {
   const SyncMergeStats({
     required this.applied,
     required this.skipped,
+    this.billConflicts = const [],
   });
 
   final int applied;
   final int skipped;
+  final List<BillPaymentConflict> billConflicts;
+}
+
+class BillResolutionPeerDirectives {
+  const BillResolutionPeerDirectives({
+    required this.cancelTxIds,
+    required this.resolveTxIds,
+    required this.splitTxIds,
+  });
+
+  final List<String> cancelTxIds;
+  final List<String> resolveTxIds;
+  final List<String> splitTxIds;
+
+  bool get isEmpty =>
+      cancelTxIds.isEmpty && resolveTxIds.isEmpty && splitTxIds.isEmpty;
 }
 
 class SyncPayloadSummary {
@@ -267,6 +286,57 @@ class SyncEngine {
     final categories = exportCategories.values.toList();
     final wallets = exportWallets.values.toList();
 
+    // Export privacy-safe claims for active unresolved shared-bill payments
+    // (including when paid from a personal wallet: wallet_id is omitted and only
+    // a generic label "Dompet Pribadi <Nama>" is shared so conflicts can be resolved
+    // without ever leaking personal wallet names or balances).
+    final allSharedBills = await (db.select(db.recurringBills)
+          ..where(
+            (b) =>
+                b.familyId.equals(familyId) &
+                b.visibility.equals(VisibilityScope.shared),
+          ))
+        .get();
+    final sharedBillById = {for (final b in allSharedBills) b.id: b};
+
+    final activeBillTxs = await (db.select(db.transactions)
+          ..where(
+            (t) =>
+                t.familyId.equals(familyId) &
+                t.isDeleted.equals(false) &
+                t.source.equals(TransactionSource.recurring),
+          ))
+        .get();
+
+    final billPaymentClaims = <Map<String, dynamic>>[];
+    for (final tx in activeBillTxs) {
+      final parsed = BudgetBillService.parseBillReceiptTag(tx.receiptHash);
+      if (parsed == null) continue;
+      final bill = sharedBillById[parsed.billId];
+      if (bill == null) continue;
+      final w = walletById[tx.walletId];
+      if (w == null) continue;
+      final isPersonal = w.visibility == VisibilityScope.personal;
+      final mName = memberById[tx.memberId]?.name ?? 'Anggota';
+      billPaymentClaims.add({
+        'tx_id': tx.id,
+        'bill_id': parsed.billId,
+        'bill_name': bill.name,
+        'month_key': parsed.monthKey,
+        'member_id': tx.memberId,
+        'member_name': mName,
+        'device_id': tx.updatedByDeviceId,
+        'wallet_scope':
+            isPersonal ? VisibilityScope.personal : VisibilityScope.shared,
+        'wallet_id': isPersonal ? null : w.id,
+        'wallet_label': isPersonal ? 'Dompet Pribadi $mName' : w.name,
+        'amount': tx.amount,
+        'paid_at': tx.date,
+        'updated_at': tx.updatedAt,
+        'category_id': tx.categoryId,
+      });
+    }
+
     final includeFamily = family != null && family.updatedAt > sinceTimestamp;
     final totalCount = (includeFamily ? 1 : 0) +
         members.length +
@@ -287,6 +357,7 @@ class SyncEngine {
       'budgets': budgets.map(_encodeBudget).toList(),
       'recurring_bills': bills.map(_encodeBill).toList(),
       'transactions': exportedTransactions,
+      'bill_payment_claims': billPaymentClaims,
     };
 
     return SyncPayloadSummary(payload: payload, recordCount: totalCount);
@@ -305,6 +376,7 @@ class SyncEngine {
 
     var applied = 0;
     var skipped = 0;
+    final conflictsByKey = <String, BillPaymentConflict>{};
 
     await db.transaction(() async {
       // 1. Family metadata
@@ -549,21 +621,72 @@ class SyncEngine {
       }
 
       // 7. Shared Transactions (including projected cross-visibility entries)
-      final knownMemberIds = (await (db.select(db.members)
-                ..where((m) => m.familyId.equals(expectedFamilyId)))
-              .get())
-          .map((m) => m.id)
-          .toSet();
-      final knownWalletIds = (await (db.select(db.wallets)
-                ..where((w) => w.familyId.equals(expectedFamilyId)))
-              .get())
-          .map((w) => w.id)
-          .toSet();
-      final knownCategoryIds = (await (db.select(db.categories)
-                ..where((c) => c.familyId.equals(expectedFamilyId)))
-              .get())
-          .map((c) => c.id)
-          .toSet();
+      final memberRows = await (db.select(db.members)
+            ..where((m) => m.familyId.equals(expectedFamilyId)))
+          .get();
+      final walletRows = await (db.select(db.wallets)
+            ..where((w) => w.familyId.equals(expectedFamilyId)))
+          .get();
+      final categoryRows = await (db.select(db.categories)
+            ..where((c) => c.familyId.equals(expectedFamilyId)))
+          .get();
+      final billRows = await (db.select(db.recurringBills)
+            ..where((b) => b.familyId.equals(expectedFamilyId)))
+          .get();
+
+      final memberById = {for (final m in memberRows) m.id: m};
+      final walletById = {for (final w in walletRows) w.id: w};
+      final billById = {for (final b in billRows) b.id: b};
+      final knownMemberIds = memberById.keys.toSet();
+      final knownWalletIds = walletById.keys.toSet();
+      final knownCategoryIds = categoryRows.map((c) => c.id).toSet();
+
+      // Snapshot local active unresolved recurring-bill payments BEFORE merging
+      // incoming transactions so we can detect concurrent payments across wallets
+      // (Shared vs Shared, Personal vs Shared, Personal vs Personal).
+      final existingBillTxs = await (db.select(db.transactions)
+            ..where(
+              (t) =>
+                  t.familyId.equals(expectedFamilyId) &
+                  t.isDeleted.equals(false) &
+                  t.source.equals(TransactionSource.recurring),
+            ))
+          .get();
+      final localBillPayByKey = <String, Transaction>{};
+      for (final t in existingBillTxs) {
+        final parsed = BudgetBillService.parseBillReceiptTag(t.receiptHash);
+        if (parsed == null) continue;
+        localBillPayByKey['${parsed.billId}_${parsed.monthKey}'] = t;
+      }
+
+      BillPaymentCandidate candidateFromLocalTx(
+        Transaction tx,
+        String billId,
+        String monthKey,
+      ) {
+        final w = walletById[tx.walletId];
+        final isPersonal = w?.visibility == VisibilityScope.personal;
+        final mName = memberById[tx.memberId]?.name ?? 'Anggota';
+        final bName = billById[billId]?.name ?? tx.merchant ?? 'Tagihan';
+        return BillPaymentCandidate(
+          txId: tx.id,
+          billId: billId,
+          billName: bName,
+          monthKey: monthKey,
+          memberId: tx.memberId,
+          memberName: mName,
+          deviceId: tx.updatedByDeviceId,
+          walletScope:
+              isPersonal ? VisibilityScope.personal : VisibilityScope.shared,
+          walletId: tx.walletId,
+          walletLabel: w?.name ?? 'Dompet',
+          amount: tx.amount,
+          paidAt: tx.date,
+          updatedAt: tx.updatedAt,
+          isLocal: true,
+          categoryId: tx.categoryId,
+        );
+      }
 
       for (final raw in _listOfMaps(payload['transactions'])) {
         if (raw['visibility'] != VisibilityScope.shared) continue;
@@ -605,6 +728,65 @@ class SyncEngine {
               knownCategoryIds.contains(fallbackId) ? fallbackId : null;
         }
 
+        // Detect concurrent shared-bill payment conflict BEFORE LWW collapses
+        // identical deterministic bill_<id>_<month> IDs (or collides with local personal payment).
+        final incomingIsDeleted = raw['is_deleted'] as bool? ?? false;
+        final incomingSource =
+            raw['source'] as String? ?? TransactionSource.manual;
+        final incomingReceipt = raw['receipt_hash'] as String?;
+        final parsedIncomingBill =
+            BudgetBillService.parseBillReceiptTag(incomingReceipt);
+        if (!incomingIsDeleted &&
+            incomingSource == TransactionSource.recurring &&
+            parsedIncomingBill != null) {
+          final conflictKey =
+              '${parsedIncomingBill.billId}_${parsedIncomingBill.monthKey}';
+          final localBillTx = localBillPayByKey[conflictKey];
+          if (localBillTx != null) {
+            final incomingAmount = raw['amount'] as int;
+            final sameTxWalletAndAmount = localBillTx.id == id &&
+                localBillTx.walletId == walletId &&
+                localBillTx.amount == incomingAmount;
+            if (!sameTxWalletAndAmount) {
+              final peerWallet = walletById[walletId];
+              final peerMemberName = memberById[memberId]?.name ?? 'Anggota';
+              final billName = billById[parsedIncomingBill.billId]?.name ??
+                  (raw['merchant'] as String?) ??
+                  'Tagihan';
+              conflictsByKey.putIfAbsent(
+                conflictKey,
+                () => BillPaymentConflict(
+                  billId: parsedIncomingBill.billId,
+                  billName: billName,
+                  monthKey: parsedIncomingBill.monthKey,
+                  localCandidate: candidateFromLocalTx(
+                    localBillTx,
+                    parsedIncomingBill.billId,
+                    parsedIncomingBill.monthKey,
+                  ),
+                  peerCandidate: BillPaymentCandidate(
+                    txId: id,
+                    billId: parsedIncomingBill.billId,
+                    billName: billName,
+                    monthKey: parsedIncomingBill.monthKey,
+                    memberId: memberId,
+                    memberName: peerMemberName,
+                    deviceId: raw['updated_by_device_id'] as String,
+                    walletScope: VisibilityScope.shared,
+                    walletId: walletId,
+                    walletLabel: peerWallet?.name ?? 'Dompet Keluarga',
+                    amount: incomingAmount,
+                    paidAt: raw['date'] as int,
+                    updatedAt: raw['updated_at'] as int,
+                    isLocal: false,
+                    categoryId: resolvedCatId,
+                  ),
+                ),
+              );
+            }
+          }
+        }
+
         if (local == null ||
             _incomingWins(
               incomingTs: raw['updated_at'] as int,
@@ -625,15 +807,13 @@ class SyncEngine {
                   date: raw['date'] as int,
                   merchant: Value(raw['merchant'] as String?),
                   note: Value(raw['note'] as String?),
-                  receiptHash: Value(raw['receipt_hash'] as String?),
-                  source: Value(
-                    raw['source'] as String? ?? TransactionSource.manual,
-                  ),
+                  receiptHash: Value(incomingReceipt),
+                  source: Value(incomingSource),
                   visibility: const Value(VisibilityScope.shared),
                   createdAt: raw['created_at'] as int,
                   updatedAt: raw['updated_at'] as int,
                   updatedByDeviceId: raw['updated_by_device_id'] as String,
-                  isDeleted: Value(raw['is_deleted'] as bool? ?? false),
+                  isDeleted: Value(incomingIsDeleted),
                 ),
               );
           applied++;
@@ -641,9 +821,399 @@ class SyncEngine {
           skipped++;
         }
       }
+
+      // 8. Inspect incoming privacy-safe bill_payment_claims to catch conflicts
+      // involving a peer's personal-wallet payment (Personal vs Shared or Personal vs Personal).
+      for (final claim in _listOfMaps(payload['bill_payment_claims'])) {
+        final billId = claim['bill_id'] as String? ?? '';
+        final monthKey = claim['month_key'] as String? ?? '';
+        final peerTxId = claim['tx_id'] as String? ?? '';
+        if (billId.isEmpty || monthKey.isEmpty || peerTxId.isEmpty) continue;
+
+        final conflictKey = '${billId}_$monthKey';
+        if (conflictsByKey.containsKey(conflictKey)) continue;
+
+        final localBillTx = localBillPayByKey[conflictKey];
+        if (localBillTx == null) continue;
+
+        final peerScope =
+            claim['wallet_scope'] as String? ?? VisibilityScope.shared;
+        final peerWalletId = claim['wallet_id'] as String?;
+        final peerAmount = claim['amount'] as int? ?? 0;
+
+        // If exact same shared wallet + amount, already converged cleanly -> no conflict!
+        if (localBillTx.id == peerTxId &&
+            peerScope == VisibilityScope.shared &&
+            localBillTx.walletId == peerWalletId &&
+            localBillTx.amount == peerAmount) {
+          continue;
+        }
+        // Ignore self-echoed personal claim
+        if (localBillTx.id == peerTxId) continue;
+
+        final billName = billById[billId]?.name ??
+            (claim['bill_name'] as String?) ??
+            localBillTx.merchant ??
+            'Tagihan';
+        final peerMemberId = claim['member_id'] as String? ?? '';
+        final peerMemberName = memberById[peerMemberId]?.name ??
+            (claim['member_name'] as String?) ??
+            'Anggota';
+        final peerLabel = (claim['wallet_label'] as String?)?.trim();
+
+        conflictsByKey[conflictKey] = BillPaymentConflict(
+          billId: billId,
+          billName: billName,
+          monthKey: monthKey,
+          localCandidate: candidateFromLocalTx(localBillTx, billId, monthKey),
+          peerCandidate: BillPaymentCandidate(
+            txId: peerTxId,
+            billId: billId,
+            billName: billName,
+            monthKey: monthKey,
+            memberId: peerMemberId,
+            memberName: peerMemberName,
+            deviceId: claim['device_id'] as String? ?? '',
+            walletScope: peerScope,
+            walletId: peerWalletId,
+            walletLabel: (peerLabel != null && peerLabel.isNotEmpty)
+                ? peerLabel
+                : (peerScope == VisibilityScope.personal
+                    ? 'Dompet Pribadi $peerMemberName'
+                    : (walletById[peerWalletId]?.name ?? 'Dompet Keluarga')),
+            amount: peerAmount,
+            paidAt: claim['paid_at'] as int? ?? localBillTx.date,
+            updatedAt: claim['updated_at'] as int? ?? localBillTx.updatedAt,
+            isLocal: false,
+            categoryId: claim['category_id'] as String?,
+          ),
+        );
+      }
     });
 
-    return SyncMergeStats(applied: applied, skipped: skipped);
+    return SyncMergeStats(
+      applied: applied,
+      skipped: skipped,
+      billConflicts: conflictsByKey.values.toList(),
+    );
+  }
+
+  /// Applies user-chosen bill conflict resolutions locally and returns any remote
+  /// directives needed to cancel/tag personal-wallet transactions on the peer.
+  Future<BillResolutionPeerDirectives> applyBillConflictResolutionsLocally({
+    required String familyId,
+    required String deviceId,
+    required List<BillConflictResolution> resolutions,
+  }) async {
+    final cancelPeerTxIds = <String>[];
+    final resolvePeerTxIds = <String>[];
+    final splitPeerTxIds = <String>[];
+
+    final nowBase = DateTime.now().toUtc().millisecondsSinceEpoch;
+
+    await db.transaction(() async {
+      for (final res in resolutions) {
+        final conflict = res.conflict;
+        final local = conflict.localCandidate;
+        final peer = conflict.peerCandidate;
+        final maxTs =
+            local.updatedAt > peer.updatedAt ? local.updatedAt : peer.updatedAt;
+        final nextTs = (nowBase > maxTs ? nowBase : maxTs) + 1000;
+        final resolvedTag = BudgetBillService.billResolvedTag(
+          conflict.billId,
+          conflict.monthKey,
+        );
+        final splitTag = BudgetBillService.billSplitTag(
+          conflict.billId,
+          conflict.monthKey,
+        );
+        final bothShared = local.walletScope == VisibilityScope.shared &&
+            peer.walletScope == VisibilityScope.shared;
+
+        switch (res.choice) {
+          case BillConflictChoice.keepLocal:
+            if (bothShared && local.walletId != null) {
+              await (db.update(db.transactions)
+                    ..where((t) => t.id.equals(local.txId)))
+                  .write(
+                TransactionsCompanion(
+                  memberId: Value(local.memberId),
+                  walletId: Value(local.walletId!),
+                  amount: Value(local.amount),
+                  date: Value(local.paidAt),
+                  receiptHash: Value(resolvedTag),
+                  isDeleted: const Value(false),
+                  updatedAt: Value(nextTs),
+                  updatedByDeviceId: Value(deviceId),
+                ),
+              );
+            } else if (local.walletScope == VisibilityScope.personal &&
+                peer.walletScope == VisibilityScope.shared) {
+              // Keep local personal tx, soft-delete the shared tx so peer cancels it on sync
+              await (db.update(db.transactions)
+                    ..where((t) => t.id.equals(local.txId)))
+                  .write(
+                TransactionsCompanion(
+                  receiptHash: Value(resolvedTag),
+                  isDeleted: const Value(false),
+                  updatedAt: Value(nextTs),
+                  updatedByDeviceId: Value(deviceId),
+                ),
+              );
+              await (db.update(db.transactions)
+                    ..where((t) => t.id.equals(peer.txId)))
+                  .write(
+                TransactionsCompanion(
+                  receiptHash: Value(resolvedTag),
+                  isDeleted: const Value(true),
+                  updatedAt: Value(nextTs),
+                  updatedByDeviceId: Value(deviceId),
+                ),
+              );
+            } else {
+              // Peer paid with a personal wallet -> mark local resolved & ask peer to cancel its personal tx
+              await (db.update(db.transactions)
+                    ..where((t) => t.id.equals(local.txId)))
+                  .write(
+                TransactionsCompanion(
+                  receiptHash: Value(resolvedTag),
+                  isDeleted: const Value(false),
+                  updatedAt: Value(nextTs),
+                  updatedByDeviceId: Value(deviceId),
+                ),
+              );
+              cancelPeerTxIds.add(peer.txId);
+            }
+
+          case BillConflictChoice.keepPeer:
+            if (bothShared && peer.walletId != null) {
+              await (db.update(db.transactions)
+                    ..where((t) => t.id.equals(peer.txId)))
+                  .write(
+                TransactionsCompanion(
+                  memberId: Value(peer.memberId),
+                  walletId: Value(peer.walletId!),
+                  amount: Value(peer.amount),
+                  date: Value(peer.paidAt),
+                  receiptHash: Value(resolvedTag),
+                  isDeleted: const Value(false),
+                  updatedAt: Value(nextTs),
+                  updatedByDeviceId: Value(deviceId),
+                ),
+              );
+            } else if (local.walletScope == VisibilityScope.personal &&
+                peer.walletScope == VisibilityScope.shared) {
+              // Cancel local personal tx; keep peer's shared tx marked resolved
+              await (db.update(db.transactions)
+                    ..where((t) => t.id.equals(local.txId)))
+                  .write(
+                TransactionsCompanion(
+                  receiptHash: Value(resolvedTag),
+                  isDeleted: const Value(true),
+                  updatedAt: Value(nextTs),
+                  updatedByDeviceId: Value(deviceId),
+                ),
+              );
+              await (db.update(db.transactions)
+                    ..where((t) => t.id.equals(peer.txId)))
+                  .write(
+                TransactionsCompanion(
+                  receiptHash: Value(resolvedTag),
+                  isDeleted: const Value(false),
+                  updatedAt: Value(nextTs),
+                  updatedByDeviceId: Value(deviceId),
+                ),
+              );
+            } else {
+              // Peer paid with a personal wallet -> cancel local tx (shared or personal)
+              // and mark peer's personal tx resolved.
+              await (db.update(db.transactions)
+                    ..where((t) => t.id.equals(local.txId)))
+                  .write(
+                TransactionsCompanion(
+                  receiptHash: Value(resolvedTag),
+                  isDeleted: const Value(true),
+                  updatedAt: Value(nextTs),
+                  updatedByDeviceId: Value(deviceId),
+                ),
+              );
+              resolvePeerTxIds.add(peer.txId);
+            }
+
+          case BillConflictChoice.keepBoth:
+            if (bothShared &&
+                local.walletId != null &&
+                peer.walletId != null) {
+              // Keep local candidate on primary ID, and insert peer candidate as a distinct split tx
+              await (db.update(db.transactions)
+                    ..where((t) => t.id.equals(local.txId)))
+                  .write(
+                TransactionsCompanion(
+                  memberId: Value(local.memberId),
+                  walletId: Value(local.walletId!),
+                  amount: Value(local.amount),
+                  date: Value(local.paidAt),
+                  receiptHash: Value(splitTag),
+                  isDeleted: const Value(false),
+                  updatedAt: Value(nextTs),
+                  updatedByDeviceId: Value(deviceId),
+                ),
+              );
+              final splitTxId =
+                  'bill_${conflict.billId}_${conflict.monthKey}_split_${peer.memberId}';
+              final bill = await (db.select(db.recurringBills)
+                    ..where((b) => b.id.equals(conflict.billId))
+                    ..limit(1))
+                  .getSingleOrNull();
+              await db.into(db.transactions).insertOnConflictUpdate(
+                    TransactionsCompanion.insert(
+                      id: splitTxId,
+                      familyId: familyId,
+                      memberId: peer.memberId,
+                      walletId: peer.walletId!,
+                      categoryId: Value(peer.categoryId ?? bill?.categoryId),
+                      type: TransactionType.expense,
+                      amount: peer.amount,
+                      date: peer.paidAt,
+                      merchant: Value(conflict.billName),
+                      note: Value('Tagihan rutin ${conflict.monthKey} (patungan)'),
+                      receiptHash: Value(splitTag),
+                      source: const Value(TransactionSource.recurring),
+                      visibility: const Value(VisibilityScope.shared),
+                      createdAt: peer.paidAt,
+                      updatedAt: nextTs,
+                      updatedByDeviceId: deviceId,
+                      isDeleted: const Value(false),
+                    ),
+                  );
+            } else {
+              // At least one side is personal -> tag both as bill_split so neither is deleted or re-flagged
+              await (db.update(db.transactions)
+                    ..where((t) => t.id.equals(local.txId)))
+                  .write(
+                TransactionsCompanion(
+                  receiptHash: Value(splitTag),
+                  updatedAt: Value(nextTs),
+                  updatedByDeviceId: Value(deviceId),
+                ),
+              );
+              if (peer.walletScope == VisibilityScope.shared) {
+                await (db.update(db.transactions)
+                      ..where((t) => t.id.equals(peer.txId)))
+                    .write(
+                  TransactionsCompanion(
+                    receiptHash: Value(splitTag),
+                    updatedAt: Value(nextTs),
+                    updatedByDeviceId: Value(deviceId),
+                  ),
+                );
+              } else {
+                splitPeerTxIds.add(peer.txId);
+              }
+            }
+        }
+      }
+    });
+
+    return BillResolutionPeerDirectives(
+      cancelTxIds: cancelPeerTxIds,
+      resolveTxIds: resolvePeerTxIds,
+      splitTxIds: splitPeerTxIds,
+    );
+  }
+
+  /// Safely applies remote bill conflict directives from an authenticated family peer.
+  /// Strictly scoped to recurring-bill transactions (`source == recurring` & valid `bill_pay:` tag)
+  /// so arbitrary personal transactions can never be modified remotely.
+  Future<int> applyRemoteBillDirectives({
+    required String expectedFamilyId,
+    required String deviceId,
+    required Map<String, dynamic> payload,
+  }) async {
+    if (payload['family_id'] != expectedFamilyId) {
+      throw ArgumentError('family_id pada directive tidak cocok.');
+    }
+
+    final cancelIds = (payload['cancel_tx_ids'] as List? ?? const [])
+        .whereType<String>()
+        .toSet();
+    final resolveIds = (payload['resolve_tx_ids'] as List? ?? const [])
+        .whereType<String>()
+        .toSet();
+    final splitIds = (payload['split_tx_ids'] as List? ?? const [])
+        .whereType<String>()
+        .toSet();
+
+    final allIds = {...cancelIds, ...resolveIds, ...splitIds};
+    if (allIds.isEmpty) return 0;
+
+    final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+    var updated = 0;
+
+    await db.transaction(() async {
+      for (final txId in allIds) {
+        final tx = await (db.select(db.transactions)
+              ..where(
+                (t) =>
+                    t.id.equals(txId) &
+                    t.familyId.equals(expectedFamilyId) &
+                    t.source.equals(TransactionSource.recurring),
+              )
+              ..limit(1))
+            .getSingleOrNull();
+        if (tx == null) continue;
+        final parsed = BudgetBillService.parseBillReceiptTag(tx.receiptHash);
+        if (parsed == null) continue;
+
+        final nextTs = (now > tx.updatedAt ? now : tx.updatedAt) + 1000;
+        if (cancelIds.contains(txId)) {
+          await (db.update(db.transactions)..where((t) => t.id.equals(txId)))
+              .write(
+            TransactionsCompanion(
+              isDeleted: const Value(true),
+              receiptHash: Value(
+                BudgetBillService.billResolvedTag(
+                  parsed.billId,
+                  parsed.monthKey,
+                ),
+              ),
+              updatedAt: Value(nextTs),
+              updatedByDeviceId: Value(deviceId),
+            ),
+          );
+          updated++;
+        } else if (resolveIds.contains(txId)) {
+          await (db.update(db.transactions)..where((t) => t.id.equals(txId)))
+              .write(
+            TransactionsCompanion(
+              receiptHash: Value(
+                BudgetBillService.billResolvedTag(
+                  parsed.billId,
+                  parsed.monthKey,
+                ),
+              ),
+              updatedAt: Value(nextTs),
+              updatedByDeviceId: Value(deviceId),
+            ),
+          );
+          updated++;
+        } else if (splitIds.contains(txId)) {
+          await (db.update(db.transactions)..where((t) => t.id.equals(txId)))
+              .write(
+            TransactionsCompanion(
+              receiptHash: Value(
+                BudgetBillService.billSplitTag(parsed.billId, parsed.monthKey),
+              ),
+              updatedAt: Value(nextTs),
+              updatedByDeviceId: Value(deviceId),
+            ),
+          );
+          updated++;
+        }
+      }
+    });
+
+    return updated;
   }
 
   bool _incomingWins({

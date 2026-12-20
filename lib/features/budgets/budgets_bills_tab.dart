@@ -1307,7 +1307,11 @@ class _PayBillSheet extends ConsumerStatefulWidget {
 class _PayBillSheetState extends ConsumerState<_PayBillSheet> {
   late final TextEditingController _amountCtrl;
   String? _walletId;
+  bool _usePersonalWalletForSharedBill = false;
   bool _saving = false;
+
+  bool get _isSharedBill =>
+      widget.item.bill.visibility == VisibilityScope.shared;
 
   @override
   void initState() {
@@ -1326,108 +1330,185 @@ class _PayBillSheetState extends ConsumerState<_PayBillSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
-    final wallets = ref.watch(allWalletsWithBalanceProvider).value ?? const [];
-    if (_walletId == null && wallets.isNotEmpty) {
-      final matchingWallet = wallets
-          .where((w) => w.wallet.visibility == widget.item.bill.visibility)
-          .firstOrNull;
-      _walletId = (matchingWallet ?? wallets.first).wallet.id;
+    final allWallets =
+        ref.watch(allWalletsWithBalanceProvider).value ?? const [];
+    final sharedWallets = allWallets
+        .where((w) => w.wallet.visibility == VisibilityScope.shared)
+        .toList();
+    final personalWallets = allWallets
+        .where((w) => w.wallet.visibility == VisibilityScope.personal)
+        .toList();
+
+    final List<WalletWithBalance> selectableWallets;
+    if (_isSharedBill) {
+      if (sharedWallets.isEmpty) {
+        selectableWallets = personalWallets;
+      } else {
+        selectableWallets = _usePersonalWalletForSharedBill
+            ? personalWallets
+            : sharedWallets;
+      }
+    } else {
+      selectableWallets = personalWallets.isNotEmpty
+          ? personalWallets
+          : allWallets;
+    }
+
+    if (selectableWallets.isNotEmpty &&
+        !selectableWallets.any((w) => w.wallet.id == _walletId)) {
+      _walletId = selectableWallets.first.wallet.id;
     }
 
     return Padding(
       padding: EdgeInsets.fromLTRB(20, 4, 20, bottomInset + 20),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            'Bayar ${widget.item.bill.name}',
-            style: Theme.of(context)
-                .textTheme
-                .titleMedium
-                ?.copyWith(fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            'Tindakan ini otomatis menandai tagihan lunas untuk ${DateFormatter.formatMonthYear(widget.month)} sekaligus mencatat pengeluaran pada dompet yang dipilih.',
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Bayar ${widget.item.bill.name}',
+              style: theme.textTheme.titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _isSharedBill
+                  ? 'Tagihan Keluarga untuk ${DateFormatter.formatMonthYear(widget.month)}. Secara default dilunasi dari Dompet Keluarga agar sinkronisasi keluarga rapi dan bebas dobel.'
+                  : 'Tindakan ini otomatis menandai tagihan lunas untuk ${DateFormatter.formatMonthYear(widget.month)} sekaligus mencatat pengeluaran pada dompet yang dipilih.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 14),
+            TextFormField(
+              controller: _amountCtrl,
+              keyboardType: TextInputType.number,
+              inputFormatters: const [IdrInputFormatter()],
+              decoration: const InputDecoration(
+                labelText: 'Nominal Aktual Dibayar (Rp)',
+                prefixText: 'Rp ',
+              ),
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<String>(
+              key: ValueKey(
+                'pay_wallet_${_usePersonalWalletForSharedBill}_${_walletId ?? ''}',
+              ),
+              isExpanded: true,
+              initialValue: selectableWallets
+                      .any((w) => w.wallet.id == _walletId)
+                  ? _walletId
+                  : null,
+              decoration: InputDecoration(
+                labelText: _isSharedBill && !_usePersonalWalletForSharedBill
+                    ? 'Bayar dari Dompet Keluarga'
+                    : 'Bayar dari Dompet Pribadi',
+                prefixIcon: Icon(
+                  _isSharedBill && !_usePersonalWalletForSharedBill
+                      ? Icons.groups_rounded
+                      : Icons.lock_outline_rounded,
                 ),
-          ),
-          const SizedBox(height: 14),
-          TextFormField(
-            controller: _amountCtrl,
-            keyboardType: TextInputType.number,
-            inputFormatters: const [IdrInputFormatter()],
-            decoration: const InputDecoration(
-              labelText: 'Nominal Aktual Dibayar (Rp)',
-              prefixText: 'Rp ',
+              ),
+              items: selectableWallets
+                  .map(
+                    (w) => DropdownMenuItem(
+                      value: w.wallet.id,
+                      child: Text(
+                        '${w.wallet.name} (${w.wallet.visibility == VisibilityScope.shared ? 'Keluarga' : 'Pribadi'} • ${CurrencyFormatter.formatCompactIdr(w.balance)})',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  )
+                  .toList(),
+              onChanged: (v) => setState(() => _walletId = v),
             ),
-          ),
-          const SizedBox(height: 12),
-          DropdownButtonFormField<String>(
-            isExpanded: true,
-            initialValue: wallets.any((w) => w.wallet.id == _walletId)
-                ? _walletId
-                : null,
-            decoration: const InputDecoration(
-              labelText: 'Bayar dari Dompet',
-              prefixIcon: Icon(Icons.account_balance_wallet_outlined),
-            ),
-            items: wallets
-                .map(
-                  (w) => DropdownMenuItem(
-                    value: w.wallet.id,
-                    child: Text(
-                      '${w.wallet.name} (${w.wallet.visibility == VisibilityScope.shared ? 'Keluarga' : 'Pribadi'} • ${CurrencyFormatter.formatCompactIdr(w.balance)})',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+            if (_isSharedBill &&
+                sharedWallets.isNotEmpty &&
+                personalWallets.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Card(
+                margin: EdgeInsets.zero,
+                color: _usePersonalWalletForSharedBill
+                    ? AppTheme.warningOf(context).withValues(alpha: 0.12)
+                    : colors.surfaceContainerLow,
+                child: SwitchListTile(
+                  dense: true,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 2,
+                  ),
+                  value: _usePersonalWalletForSharedBill,
+                  onChanged: _saving
+                      ? null
+                      : (v) {
+                          setState(() {
+                            _usePersonalWalletForSharedBill = v;
+                            final nextPool =
+                                v ? personalWallets : sharedWallets;
+                            _walletId = nextPool.isNotEmpty
+                                ? nextPool.first.wallet.id
+                                : null;
+                          });
+                        },
+                  title: const Text(
+                    'Bayar 1 periode ini pakai Dompet Pribadi',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                )
-                .toList(),
-            onChanged: (v) => setState(() => _walletId = v),
-          ),
-          const SizedBox(height: 18),
-          FilledButton.icon(
-            onPressed: _saving
-                ? null
-                : () async {
-                    final wallet = wallets
-                        .where((w) => w.wallet.id == _walletId)
-                        .firstOrNull
-                        ?.wallet;
-                    final amount =
-                        CurrencyFormatter.parseIdr(_amountCtrl.text) ?? 0;
-                    if (wallet == null || amount <= 0) return;
+                  subtitle: const Text(
+                    'Detail dompet pribadi tetap privat. Jika pasangan juga membayar periode ini sebelum sync, akan muncul dialog pilih dompet saat Wi-Fi Sync.',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 18),
+            FilledButton.icon(
+              onPressed: _saving
+                  ? null
+                  : () async {
+                      final wallet = selectableWallets
+                          .where((w) => w.wallet.id == _walletId)
+                          .firstOrNull
+                          ?.wallet;
+                      final amount =
+                          CurrencyFormatter.parseIdr(_amountCtrl.text) ?? 0;
+                      if (wallet == null || amount <= 0) return;
 
-                    setState(() => _saving = true);
-                    try {
-                      await ref.read(budgetBillServiceProvider).payBill(
-                            bill: widget.item.bill,
-                            wallet: wallet,
-                            month: widget.month,
-                            overrideAmount: amount,
-                          );
-                      if (context.mounted) {
-                        Navigator.pop(context);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              '${widget.item.bill.name} dicatat lunas (${CurrencyFormatter.formatIdr(amount)}).',
+                      setState(() => _saving = true);
+                      try {
+                        await ref.read(budgetBillServiceProvider).payBill(
+                              bill: widget.item.bill,
+                              wallet: wallet,
+                              month: widget.month,
+                              overrideAmount: amount,
+                            );
+                        if (context.mounted) {
+                          Navigator.pop(context);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                '${widget.item.bill.name} dicatat lunas (${CurrencyFormatter.formatIdr(amount)}).',
+                              ),
                             ),
-                          ),
-                        );
+                          );
+                        }
+                      } finally {
+                        if (mounted) setState(() => _saving = false);
                       }
-                    } finally {
-                      if (mounted) setState(() => _saving = false);
-                    }
-                  },
-            icon: const Icon(Icons.check_rounded),
-            label: Text(_saving ? 'Memproses...' : 'Konfirmasi Lunas & Catat'),
-          ),
-        ],
+                    },
+              icon: const Icon(Icons.check_rounded),
+              label: Text(_saving ? 'Memproses...' : 'Konfirmasi Lunas & Catat'),
+            ),
+          ],
+        ),
       ),
     );
   }

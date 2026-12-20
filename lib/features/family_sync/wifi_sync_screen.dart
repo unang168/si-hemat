@@ -5,6 +5,8 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:si_hemat/app/providers.dart';
 import 'package:si_hemat/app/theme/app_theme.dart';
+import 'package:si_hemat/core/constants/sync_constants.dart';
+import 'package:si_hemat/core/utils/currency_formatter.dart';
 import 'package:si_hemat/core/utils/date_formatter.dart';
 import 'package:si_hemat/features/family_sync/sync_transport.dart';
 
@@ -91,9 +93,13 @@ class _WifiSyncScreenState extends ConsumerState<WifiSyncScreen> {
         _lastResultBanner =
             '$modeLabel selesai dengan ${res.peerName}! Kirim ${res.sentRecords} data, terima ${res.receivedApplied} pembaruan.';
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(_lastResultBanner!)),
-      );
+      if (res.billConflicts.isNotEmpty) {
+        await _promptBillConflictResolution(peer, res.billConflicts);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(_lastResultBanner!)),
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = e.toString());
@@ -132,6 +138,50 @@ class _WifiSyncScreenState extends ConsumerState<WifiSyncScreen> {
         _lastResultBanner =
             '$modeLabel berhasil dengan ${res.peerName}! Kirim ${res.sentRecords}, terima ${res.receivedApplied} pembaruan.';
       });
+      if (res.billConflicts.isNotEmpty) {
+        await _promptBillConflictResolution(peer, res.billConflicts);
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
+  }
+
+  Future<void> _promptBillConflictResolution(
+    SyncPeerInfo peer,
+    List<BillPaymentConflict> conflicts,
+  ) async {
+    if (!mounted || conflicts.isEmpty) return;
+    final resolutions = await showDialog<List<BillConflictResolution>>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _BillConflictResolutionDialog(conflicts: conflicts),
+    );
+    if (resolutions == null || resolutions.isEmpty || !mounted) return;
+
+    setState(() {
+      _syncing = true;
+      _error = null;
+    });
+    try {
+      await ref
+          .read(wifiLanSyncServiceProvider)
+          .applyBillConflictResolutions(peer: peer, resolutions: resolutions);
+      final fam = ref.read(activeFamilyProvider).value;
+      if (fam != null) {
+        await ref
+            .read(billNotificationServiceProvider)
+            .rescheduleAllForFamily(fam.id);
+      }
+      if (!mounted) return;
+      setState(() {
+        _lastResultBanner =
+            'Konfirmasi ${resolutions.length} konflik pelunasan tagihan berhasil diterapkan & disinkronkan ke kedua HP!';
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_lastResultBanner!)),
+      );
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     } finally {
@@ -553,6 +603,246 @@ class _ManualSyncDialogState extends State<_ManualSyncDialog> {
         FilledButton(
           onPressed: _submit,
           child: const Text('Sambungkan & Sync'),
+        ),
+      ],
+    );
+  }
+}
+
+class _BillConflictResolutionDialog extends StatefulWidget {
+  const _BillConflictResolutionDialog({required this.conflicts});
+
+  final List<BillPaymentConflict> conflicts;
+
+  @override
+  State<_BillConflictResolutionDialog> createState() =>
+      _BillConflictResolutionDialogState();
+}
+
+class _BillConflictResolutionDialogState
+    extends State<_BillConflictResolutionDialog> {
+  late final Map<String, BillConflictChoice> _choices;
+
+  @override
+  void initState() {
+    super.initState();
+    _choices = {
+      for (final c in widget.conflicts)
+        c.conflictKey: c.peerCandidate.updatedAt > c.localCandidate.updatedAt
+            ? BillConflictChoice.keepPeer
+            : BillConflictChoice.keepLocal,
+    };
+  }
+
+  String _formatPaidTime(int ms) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    return '${DateFormatter.formatShortDate(dt)} $hh:$mm';
+  }
+
+  Widget _buildOptionTile({
+    required BuildContext context,
+    required bool selected,
+    required String title,
+    required String subtitle,
+    required bool isPersonal,
+    required VoidCallback onTap,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            color: selected
+                ? colors.primaryContainer.withValues(alpha: 0.45)
+                : colors.surfaceContainerLow,
+            border: Border.all(
+              color: selected ? colors.primary : colors.outlineVariant,
+              width: selected ? 1.5 : 1,
+            ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                selected
+                    ? Icons.radio_button_checked_rounded
+                    : Icons.radio_button_off_rounded,
+                size: 20,
+                color: selected ? colors.primary : colors.onSurfaceVariant,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        if (isPersonal)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 4),
+                            child: Icon(
+                              Icons.lock_outline_rounded,
+                              size: 14,
+                              color: AppTheme.warningOf(context),
+                            ),
+                          ),
+                        Expanded(
+                          child: Text(
+                            title,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final warningColor = AppTheme.warningOf(context);
+
+    return AlertDialog(
+      title: Row(
+        children: [
+          Icon(Icons.warning_amber_rounded, color: warningColor),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Konfirmasi Tagihan (${widget.conflicts.length})',
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Tagihan berikut dilunasi di kedua HP dengan dompet berbeda sebelum sync. Pilih sumber dompet yang sah — pilihan yang tidak dipilih akan otomatis dibatalkan di kedua HP.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 12),
+              for (final c in widget.conflicts) ...[
+                Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: colors.outlineVariant),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${c.billName} (${c.monthKey})',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      _buildOptionTile(
+                        context: context,
+                        selected:
+                            _choices[c.conflictKey] == BillConflictChoice.keepLocal,
+                        title:
+                            '${c.localCandidate.walletLabel} • ${CurrencyFormatter.formatIdr(c.localCandidate.amount)}',
+                        subtitle:
+                            'HP ini (${c.localCandidate.memberName}) • ${_formatPaidTime(c.localCandidate.paidAt)}',
+                        isPersonal: c.localCandidate.walletScope ==
+                            VisibilityScope.personal,
+                        onTap: () => setState(
+                          () => _choices[c.conflictKey] =
+                              BillConflictChoice.keepLocal,
+                        ),
+                      ),
+                      _buildOptionTile(
+                        context: context,
+                        selected:
+                            _choices[c.conflictKey] == BillConflictChoice.keepPeer,
+                        title:
+                            '${c.peerCandidate.walletLabel} • ${CurrencyFormatter.formatIdr(c.peerCandidate.amount)}',
+                        subtitle:
+                            'HP pasangan (${c.peerCandidate.memberName}) • ${_formatPaidTime(c.peerCandidate.paidAt)}',
+                        isPersonal: c.peerCandidate.walletScope ==
+                            VisibilityScope.personal,
+                        onTap: () => setState(
+                          () => _choices[c.conflictKey] =
+                              BillConflictChoice.keepPeer,
+                        ),
+                      ),
+                      _buildOptionTile(
+                        context: context,
+                        selected:
+                            _choices[c.conflictKey] == BillConflictChoice.keepBoth,
+                        title: 'Simpan keduanya (bayar patungan / terpisah)',
+                        subtitle:
+                            'Pertahankan kedua transaksi tanpa membatalkan salah satu.',
+                        isPersonal: false,
+                        onTap: () => setState(
+                          () => _choices[c.conflictKey] =
+                              BillConflictChoice.keepBoth,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Nanti Saja'),
+        ),
+        FilledButton.icon(
+          onPressed: () {
+            final results = widget.conflicts
+                .map(
+                  (c) => BillConflictResolution(
+                    conflict: c,
+                    choice: _choices[c.conflictKey] ??
+                        BillConflictChoice.keepLocal,
+                  ),
+                )
+                .toList();
+            Navigator.pop(context, results);
+          },
+          icon: const Icon(Icons.check_rounded, size: 18),
+          label: const Text('Terapkan & Sinkronkan'),
         ),
       ],
     );

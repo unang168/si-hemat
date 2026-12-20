@@ -316,6 +316,7 @@ class WifiLanSyncService implements SyncTransport {
               sentRecords: serverExport.recordCount,
               receivedApplied: mergeStats.applied,
               receivedSkipped: mergeStats.skipped,
+              billConflicts: mergeStats.billConflicts,
             ),
           );
         }
@@ -326,6 +327,54 @@ class WifiLanSyncService implements SyncTransport {
           'synced_at': syncTime,
           'sent_count': serverExport.recordCount,
           'envelope': responseEnvelope,
+        });
+        return;
+      }
+
+      if (req.method == 'POST' && req.uri.path == '/sync/resolve-bills') {
+        final rawBody = await utf8.decoder.bind(req).join();
+        final body = jsonDecode(rawBody) as Map<String, dynamic>;
+
+        final peerDeviceId = body['device_id'] as String? ?? '';
+        final nonce = body['nonce'] as String? ?? '';
+        final providedHmac = body['hmac'] as String? ?? '';
+        final envelope = body['envelope'];
+
+        if (peerDeviceId.isEmpty ||
+            nonce.isEmpty ||
+            envelope is! Map<String, dynamic>) {
+          _writeJson(req.response, HttpStatus.badRequest, {
+            'error': 'Payload resolusi tagihan tidak lengkap.',
+          });
+          return;
+        }
+
+        final validHmac = await SyncCrypto.verifyHandshakeHmac(
+          familySecret: _activeFamilySecret!,
+          deviceId: peerDeviceId,
+          nonce: nonce,
+          providedHmac: providedHmac,
+        );
+        if (!validHmac) {
+          _writeJson(req.response, HttpStatus.forbidden, {
+            'error': 'Kunci keluarga tidak cocok (HMAC ditolak).',
+          });
+          return;
+        }
+
+        final directivesPayload = await SyncCrypto.decryptJson(
+          envelope: envelope,
+          familySecret: _activeFamilySecret!,
+        );
+        final updatedCount = await _engine.applyRemoteBillDirectives(
+          expectedFamilyId: _activeFamilyId!,
+          deviceId: _myDeviceId!,
+          payload: directivesPayload,
+        );
+
+        _writeJson(req.response, HttpStatus.ok, {
+          'ok': true,
+          'updated_count': updatedCount,
         });
         return;
       }
@@ -467,7 +516,74 @@ class WifiLanSyncService implements SyncTransport {
       sentRecords: localExport.recordCount,
       receivedApplied: mergeStats.applied,
       receivedSkipped: mergeStats.skipped,
+      billConflicts: mergeStats.billConflicts,
     );
+  }
+
+  /// Applies user-selected bill conflict resolutions locally, delivers any
+  /// encrypted cancel/split directives for personal-wallet bill payments to [peer],
+  /// and runs a quick follow-up sync so both devices converge immediately.
+  Future<SyncRunResult> applyBillConflictResolutions({
+    required SyncPeerInfo peer,
+    required List<BillConflictResolution> resolutions,
+  }) async {
+    await _loadIdentity();
+    if (resolutions.isEmpty) {
+      return SyncRunResult(
+        peerName: peer.name,
+        sentRecords: 0,
+        receivedApplied: 0,
+        receivedSkipped: 0,
+      );
+    }
+
+    final directives = await _engine.applyBillConflictResolutionsLocally(
+      familyId: _activeFamilyId!,
+      deviceId: _myDeviceId!,
+      resolutions: resolutions,
+    );
+
+    if (!directives.isEmpty) {
+      final nonce = SyncCrypto.generateNonce();
+      final hmac = await SyncCrypto.computeHandshakeHmac(
+        familySecret: _activeFamilySecret!,
+        deviceId: _myDeviceId!,
+        nonce: nonce,
+      );
+      final encryptedEnvelope = await SyncCrypto.encryptJson(
+        payload: {
+          'family_id': _activeFamilyId!,
+          'cancel_tx_ids': directives.cancelTxIds,
+          'resolve_tx_ids': directives.resolveTxIds,
+          'split_tx_ids': directives.splitTxIds,
+        },
+        familySecret: _activeFamilySecret!,
+      );
+      final url = 'http://${peer.host}:${peer.port}/sync/resolve-bills';
+      try {
+        await _dio.post<dynamic>(
+          url,
+          data: jsonEncode({
+            'device_id': _myDeviceId,
+            'nonce': nonce,
+            'hmac': hmac,
+            'envelope': encryptedEnvelope,
+          }),
+          options: Options(headers: {'Content-Type': 'application/json'}),
+        );
+      } on DioException catch (e) {
+        if (e.response?.statusCode == HttpStatus.forbidden) {
+          throw const SyncAuthException(
+            'Konfirmasi tagihan ditolak oleh perangkat tujuan.',
+          );
+        }
+        throw Exception(
+          'Gagal mengirim konfirmasi pembatalan tagihan ke ${peer.name}. Pastikan layar Sync di HP pasangan masih terbuka.',
+        );
+      }
+    }
+
+    return syncWithPeer(peer);
   }
 
   Future<String?> _detectLocalIpv4() async {

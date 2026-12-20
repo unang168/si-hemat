@@ -202,8 +202,43 @@ class BudgetBillService {
     return DateTime(y, m, 1);
   }
 
+  /// Deterministic transaction ID for paying a shared bill from a shared wallet
+  /// so concurrent payments of the same bill & month on 2 devices never duplicate.
+  static String sharedBillTxId(String billId, String monthKey) =>
+      'bill_${billId}_$monthKey';
+
+  /// Deterministic per-device transaction ID when paying from a personal wallet
+  /// (or paying a personal bill), so personal wallet payments stay isolated locally
+  /// while still being linkable for sync conflict resolution.
+  static String personalBillTxId(
+    String billId,
+    String monthKey,
+    String deviceId,
+  ) =>
+      'bill_${billId}_${monthKey}_p_$deviceId';
+
+  static String billReceiptTag(String billId, String monthKey) =>
+      'bill_pay:$billId:$monthKey';
+
+  static String billSplitTag(String billId, String monthKey) =>
+      'bill_split:$billId:$monthKey';
+
+  static String billResolvedTag(String billId, String monthKey) =>
+      'bill_resolved:$billId:$monthKey';
+
+  static ({String billId, String monthKey})? parseBillReceiptTag(String? raw) {
+    if (raw == null || !raw.startsWith('bill_pay:')) return null;
+    final parts = raw.split(':');
+    if (parts.length != 3 || parts[1].isEmpty || parts[2].isEmpty) return null;
+    return (billId: parts[1], monthKey: parts[2]);
+  }
+
   /// Marks bill paid for [month] and automatically records the expense transaction
   /// anchored inside [month] so that month's budget & report immediately reflect it.
+  ///
+  /// For shared bills paid from a shared wallet, uses a deterministic ID
+  /// (`bill_<billId>_<YYYY-MM>`) so concurrent offline payments on 2 family devices
+  /// converge to a single transaction instead of double-counting.
   Future<String> payBill({
     required RecurringBill bill,
     required Wallet wallet,
@@ -213,9 +248,12 @@ class BudgetBillService {
   }) async {
     final deviceId = await onboarding.getOrCreateDeviceId();
     final memberId = await _resolveMemberId(bill.familyId);
-    final txVisibility = wallet.visibility == VisibilityScope.personal
+    final isPersonalWallet = wallet.visibility == VisibilityScope.personal;
+    final isSharedBill = bill.visibility == VisibilityScope.shared;
+    final txVisibility = isPersonalWallet
         ? VisibilityScope.personal
         : bill.visibility;
+    final monthKey = DateFormatter.monthKey(month);
 
     final now = DateTime.now();
     final DateTime effectivePaidAt;
@@ -233,16 +271,22 @@ class BudgetBillService {
       );
     }
 
+    final deterministicTxId = (isSharedBill && !isPersonalWallet)
+        ? sharedBillTxId(bill.id, monthKey)
+        : personalBillTxId(bill.id, monthKey, deviceId);
+
     final txId = await db.payRecurringBillAtomically(
       bill: bill,
-      transactionId: _uuid.v4(),
+      transactionId: deterministicTxId,
       memberId: memberId,
       walletId: wallet.id,
       visibility: txVisibility,
-      monthKey: DateFormatter.monthKey(month),
+      monthKey: monthKey,
       paidAt: effectivePaidAt,
       deviceId: deviceId,
       overrideAmount: overrideAmount,
+      receiptHash: billReceiptTag(bill.id, monthKey),
+      updateBillDefaultWallet: wallet.visibility == bill.visibility,
     );
     await _syncBillNotifications(bill.familyId);
     return txId;

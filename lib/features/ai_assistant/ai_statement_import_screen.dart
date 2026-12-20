@@ -46,6 +46,7 @@ class _AiStatementImportScreenState
 
   StatementImportResult? _result;
   List<StatementDraftItem> _items = const [];
+  String _reviewFilter = 'all'; // all | needs_check | duplicates
   bool _rememberAccountHint = true;
   bool _dismissedMismatchBanner = false;
   bool _hydratedInitialDrafts = false;
@@ -377,6 +378,7 @@ class _AiStatementImportScreenState
     setState(() {
       _result = res;
       _items = res.items;
+      _reviewFilter = 'all';
       _rememberAccountHint =
           res.hasDetectedAccount && res.suggestedWalletId == null;
     });
@@ -394,10 +396,55 @@ class _AiStatementImportScreenState
                 familyId: family.id,
                 walletId: newWalletId,
                 items: _items,
+                detectedAccountHolder: _result?.detectedAccountHolder,
               );
       if (!mounted) return;
       setState(() => _items = rechecked);
     }
+  }
+
+  Future<void> _assignSelfTransferTarget(int index, Wallet targetWallet) async {
+    final family = ref.read(activeFamilyProvider).value;
+    final item = _items[index];
+    ({String txId, String walletName})? mergeMatch;
+    if (family != null) {
+      mergeMatch = await ref
+          .read(statementImportServiceProvider)
+          .findMergeableIncomeForTransfer(
+            familyId: family.id,
+            toWalletId: targetWallet.id,
+            date: item.date,
+            amount: item.amount,
+          );
+    }
+    if (!mounted) return;
+    setState(() {
+      final next = List<StatementDraftItem>.from(_items);
+      next[index] = item.copyWith(
+        type: TransactionType.transfer,
+        toWalletId: targetWallet.id,
+        toWalletName: targetWallet.name,
+        isSelfTransferSuspected: false,
+        clearSelfTransferHint: true,
+        candidateWalletIds: const [],
+        mergeExistingIncomeId: mergeMatch?.txId,
+        mergeExistingWalletName: mergeMatch?.walletName,
+        clearMergeIncome: mergeMatch == null,
+      );
+      _items = next;
+    });
+  }
+
+  void _dismissSelfTransferFlag(int index) {
+    setState(() {
+      final next = List<StatementDraftItem>.from(_items);
+      next[index] = next[index].copyWith(
+        isSelfTransferSuspected: false,
+        clearSelfTransferHint: true,
+        candidateWalletIds: const [],
+      );
+      _items = next;
+    });
   }
 
   Future<void> _saveSelected() async {
@@ -433,6 +480,7 @@ class _AiStatementImportScreenState
                     _rememberAccountHint && (_result?.hasDetectedAccount ?? false),
                 detectedBank: _result?.detectedBank,
                 detectedAccountLast4: _result?.detectedAccountLast4,
+                detectedAccountHolder: _result?.detectedAccountHolder,
               );
       ref.invalidate(walletBankHintsProvider);
       if (!mounted) return;
@@ -552,9 +600,31 @@ class _AiStatementImportScreenState
       ),
     );
     if (updated == null || !mounted) return;
+    var finalItem = updated;
+    final family = ref.read(activeFamilyProvider).value;
+    if (family != null &&
+        finalItem.type == TransactionType.transfer &&
+        finalItem.toWalletId != null) {
+      final mergeMatch = await ref
+          .read(statementImportServiceProvider)
+          .findMergeableIncomeForTransfer(
+            familyId: family.id,
+            toWalletId: finalItem.toWalletId!,
+            date: finalItem.date,
+            amount: finalItem.amount,
+          );
+      finalItem = finalItem.copyWith(
+        mergeExistingIncomeId: mergeMatch?.txId,
+        mergeExistingWalletName: mergeMatch?.walletName,
+        clearMergeIncome: mergeMatch == null,
+      );
+    } else {
+      finalItem = finalItem.copyWith(clearMergeIncome: true);
+    }
+    if (!mounted) return;
     setState(() {
       final next = List<StatementDraftItem>.from(_items);
-      next[index] = updated;
+      next[index] = finalItem;
       _items = next;
     });
   }
@@ -593,6 +663,17 @@ class _AiStatementImportScreenState
 
     final selectedItems = _items.where((e) => e.selected).toList();
     final duplicateCount = _items.where((e) => e.isDuplicate).length;
+    final suspectedCount =
+        _items.where((e) => e.isSelfTransferSuspected).length;
+    final walletById = {for (final w in wallets) w.id: w};
+    final visibleIndices = <int>[
+      for (var i = 0; i < _items.length; i++)
+        if (_reviewFilter == 'all' ||
+            (_reviewFilter == 'needs_check' &&
+                _items[i].isSelfTransferSuspected) ||
+            (_reviewFilter == 'duplicates' && _items[i].isDuplicate))
+          i,
+    ];
     final totalIn = selectedItems
         .where((e) => e.type == TransactionType.income)
         .fold<int>(0, (s, e) => s + e.amount);
@@ -1203,6 +1284,42 @@ class _AiStatementImportScreenState
                         color: colors.onSurfaceVariant,
                       ),
                     ),
+                    if (suspectedCount > 0 || duplicateCount > 0) ...[
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          ChoiceChip(
+                            label: Text('Semua (${_items.length})'),
+                            selected: _reviewFilter == 'all',
+                            onSelected: (_) =>
+                                setState(() => _reviewFilter = 'all'),
+                          ),
+                          if (suspectedCount > 0)
+                            ChoiceChip(
+                              avatar: Icon(
+                                Icons.swap_horiz_rounded,
+                                size: 16,
+                                color: warningColor,
+                              ),
+                              label: Text('Perlu Cek ($suspectedCount)'),
+                              selected: _reviewFilter == 'needs_check',
+                              onSelected: (_) => setState(
+                                () => _reviewFilter = 'needs_check',
+                              ),
+                            ),
+                          if (duplicateCount > 0)
+                            ChoiceChip(
+                              label: Text('Duplikat ($duplicateCount)'),
+                              selected: _reviewFilter == 'duplicates',
+                              onSelected: (_) => setState(
+                                () => _reviewFilter = 'duplicates',
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -1210,9 +1327,14 @@ class _AiStatementImportScreenState
             const SizedBox(height: 10),
 
             // Draft Rows
-            for (var i = 0; i < _items.length; i++) ...[
+            for (final i in visibleIndices) ...[
               _StatementDraftCard(
                 item: _items[i],
+                candidateWallets: _items[i]
+                    .candidateWalletIds
+                    .map((id) => walletById[id])
+                    .whereType<Wallet>()
+                    .toList(),
                 incomeColor: incomeColor,
                 expenseColor: expenseColor,
                 transferColor: transferColor,
@@ -1224,6 +1346,9 @@ class _AiStatementImportScreenState
                     _items = next;
                   });
                 },
+                onQuickSelectTargetWallet: (w) =>
+                    _assignSelfTransferTarget(i, w),
+                onDismissSelfTransfer: () => _dismissSelfTransferFlag(i),
                 onTapEdit: () => _editItem(i, wallets, categories),
               ),
               const SizedBox(height: 8),
@@ -1283,20 +1408,26 @@ class _TotalPill extends StatelessWidget {
 class _StatementDraftCard extends StatelessWidget {
   const _StatementDraftCard({
     required this.item,
+    required this.candidateWallets,
     required this.incomeColor,
     required this.expenseColor,
     required this.transferColor,
     required this.warningColor,
     required this.onToggleSelected,
+    required this.onQuickSelectTargetWallet,
+    required this.onDismissSelfTransfer,
     required this.onTapEdit,
   });
 
   final StatementDraftItem item;
+  final List<Wallet> candidateWallets;
   final Color incomeColor;
   final Color expenseColor;
   final Color transferColor;
   final Color warningColor;
   final ValueChanged<bool> onToggleSelected;
+  final ValueChanged<Wallet> onQuickSelectTargetWallet;
+  final VoidCallback onDismissSelfTransfer;
   final VoidCallback onTapEdit;
 
   @override
@@ -1409,6 +1540,84 @@ class _StatementDraftCard extends StatelessWidget {
                             color: warningColor,
                             fontWeight: FontWeight.w700,
                           ),
+                        ),
+                      ),
+                    ],
+                    if (!item.isDuplicate &&
+                        item.mergeExistingIncomeId != null) ...[
+                      const SizedBox(height: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: transferColor.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          '⇄ Gabungkan dengan Pemasukan di ${item.mergeExistingWalletName ?? 'Dompet Tujuan'} (anti-dobel)',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: transferColor,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (!item.isDuplicate && item.isSelfTransferSuspected) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: warningColor.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: warningColor.withValues(alpha: 0.4),
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '⇄ ${item.selfTransferHint ?? 'Indikasi Transfer ke Dompet Sendiri — pilih dompet tujuan'}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: warningColor,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            if (candidateWallets.isNotEmpty) ...[
+                              const SizedBox(height: 6),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: [
+                                  for (final w in candidateWallets.take(4))
+                                    ActionChip(
+                                      visualDensity: VisualDensity.compact,
+                                      avatar: Icon(
+                                        Icons.arrow_forward_rounded,
+                                        size: 14,
+                                        color: transferColor,
+                                      ),
+                                      label: Text(
+                                        w.name,
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                      onPressed: () =>
+                                          onQuickSelectTargetWallet(w),
+                                    ),
+                                  ActionChip(
+                                    visualDensity: VisualDensity.compact,
+                                    label: const Text(
+                                      'Bukan Transfer',
+                                      style: TextStyle(fontSize: 12),
+                                    ),
+                                    onPressed: onDismissSelfTransfer,
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                     ],
@@ -1600,6 +1809,9 @@ class _EditStatementItemSheetState extends State<_EditStatementItemSheet> {
         toWalletId: resolvedToWalletId,
         toWalletName: resolvedToWalletName,
         clearToWallet: _type != TransactionType.transfer,
+        isSelfTransferSuspected: false,
+        clearSelfTransferHint: true,
+        candidateWalletIds: const [],
       ),
     );
   }

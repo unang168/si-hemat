@@ -278,6 +278,7 @@ class _WalletFormSheetState extends ConsumerState<_WalletFormSheet> {
   late final TextEditingController _initialBalanceCtrl;
   late final TextEditingController _bankNameCtrl;
   late final TextEditingController _last4Ctrl;
+  late final TextEditingController _holderCtrl;
   late String _type;
   late String _visibility;
   late int _color;
@@ -299,6 +300,9 @@ class _WalletFormSheetState extends ConsumerState<_WalletFormSheet> {
     _last4Ctrl = TextEditingController(
       text: widget.existingHint?.last4 ?? '',
     );
+    _holderCtrl = TextEditingController(
+      text: widget.existingHint?.accountHolder ?? '',
+    );
     _type = e?.type ?? WalletType.bank;
     _visibility = e?.visibility ?? VisibilityScope.shared;
     _color = e?.color ?? AppIcons.walletColorPalette.first;
@@ -310,6 +314,7 @@ class _WalletFormSheetState extends ConsumerState<_WalletFormSheet> {
     _initialBalanceCtrl.dispose();
     _bankNameCtrl.dispose();
     _last4Ctrl.dispose();
+    _holderCtrl.dispose();
     super.dispose();
   }
 
@@ -344,6 +349,7 @@ class _WalletFormSheetState extends ConsumerState<_WalletFormSheet> {
         walletId: walletId,
         bankName: _type == WalletType.cash ? '' : _bankNameCtrl.text,
         last4: _type == WalletType.cash ? '' : _last4Ctrl.text,
+        accountHolder: _type == WalletType.cash ? '' : _holderCtrl.text,
       );
       ref.invalidate(walletBankHintsProvider);
       if (mounted) Navigator.pop(context);
@@ -536,9 +542,19 @@ class _WalletFormSheetState extends ConsumerState<_WalletFormSheet> {
                     ),
                   ],
                 ),
+                const SizedBox(height: 10),
+                TextFormField(
+                  controller: _holderCtrl,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(
+                    labelText: 'Nama Pemilik Rekening (opsional)',
+                    hintText: 'Sesuai mutasi bank, mis. BUDI SANTOSO',
+                    prefixIcon: Icon(Icons.person_outline_rounded),
+                  ),
+                ),
                 const SizedBox(height: 4),
                 Text(
-                  'Opsional (terenkripsi lokal) agar Import Mutasi PDF otomatis mengenali dompet ini.',
+                  'Opsional (terenkripsi lokal) agar Import Mutasi otomatis mengenali dompet ini & menandai transfer ke dompet sendiri.',
                   style: theme.textTheme.labelSmall?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),

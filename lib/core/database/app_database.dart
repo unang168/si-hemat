@@ -1446,6 +1446,8 @@ class AppDatabase extends _$AppDatabase {
 
   /// Atomically marks a recurring bill paid for [monthKey] (appending to `paidMonths` so
   /// all previously paid months remain recorded) AND records the expense transaction.
+  /// Only updates `recurring_bills.walletId` when [updateBillDefaultWallet] is true
+  /// so paying a shared bill from a personal wallet never leaks a personal wallet FK.
   Future<String> payRecurringBillAtomically({
     required RecurringBill bill,
     required String transactionId,
@@ -1456,6 +1458,8 @@ class AppDatabase extends _$AppDatabase {
     required DateTime paidAt,
     required String deviceId,
     int? overrideAmount,
+    String? receiptHash,
+    bool updateBillDefaultWallet = true,
   }) async {
     final now = DateTime.now().toUtc().millisecondsSinceEpoch;
     final actualAmount = overrideAmount ?? bill.amount;
@@ -1472,13 +1476,15 @@ class AppDatabase extends _$AppDatabase {
         RecurringBillsCompanion(
           lastPaidMonth: Value(sortedPaid.last),
           paidMonths: Value(sortedPaid.join(',')),
-          walletId: Value(walletId),
+          walletId: updateBillDefaultWallet
+              ? Value(walletId)
+              : const Value.absent(),
           updatedAt: Value(now),
           updatedByDeviceId: Value(deviceId),
         ),
       );
 
-      await into(transactions).insert(
+      await into(transactions).insertOnConflictUpdate(
         TransactionsCompanion.insert(
           id: transactionId,
           familyId: bill.familyId,
@@ -1490,11 +1496,13 @@ class AppDatabase extends _$AppDatabase {
           date: paidAt.toUtc().millisecondsSinceEpoch,
           merchant: Value(bill.name),
           note: Value('Tagihan rutin $monthKey'),
+          receiptHash: Value(_cleanOptional(receiptHash)),
           source: const Value(TransactionSource.recurring),
           visibility: Value(visibility),
           createdAt: now,
           updatedAt: now,
           updatedByDeviceId: deviceId,
+          isDeleted: const Value(false),
         ),
       );
     });
